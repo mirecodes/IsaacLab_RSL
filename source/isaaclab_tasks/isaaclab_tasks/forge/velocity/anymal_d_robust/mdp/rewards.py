@@ -1,0 +1,212 @@
+# Copyright (c) 2022-2026, The Isaac Lab Project Developers (https://github.com/isaac-sim/IsaacLab/blob/main/CONTRIBUTORS.md).
+# All rights reserved.
+#
+# SPDX-License-Identifier: BSD-3-Clause
+
+"""Reward terms from Miki et al. 2022 (Sec. S7), copied from ``forge/velocity/go2_velocity/mdp/rewards.py``.
+
+Penalties return non-negative magnitudes; the sign lives in the reward weight, as elsewhere in Isaac Lab.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Sequence
+from typing import TYPE_CHECKING
+
+import torch
+
+from isaaclab.managers import ManagerTermBase, RewardTermCfg, SceneEntityCfg
+
+if TYPE_CHECKING:
+    from isaaclab.assets import Articulation
+    from isaaclab.envs import ManagerBasedRLEnv
+    from isaaclab.sensors import ContactSensor, RayCaster
+
+    from .actions import CPGJointPositionAction
+
+
+def _saturated_tracking(projected: torch.Tensor, desired: torch.Tensor, std: float) -> torch.Tensor:
+    """1 once ``projected`` reaches ``desired`` (>= 0), otherwise ``exp(-((projected - desired) / std)^2)``."""
+    return torch.where(projected > desired, 1.0, torch.exp(-torch.square((projected - desired) / std)))
+
+
+def track_lin_vel_saturated(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    std: float = 1.0,
+    zero_command_threshold: float = 0.05,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """r_lv: reward the base velocity projected on the commanded direction, saturating at the commanded speed.
+
+    For a zero command the reward is ``exp(-|v / std|^2)``.
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    v = asset.data.root_lin_vel_b.torch[:, :2]
+    v_des = env.command_manager.get_command(command_name)[:, :2]
+    speed_des = v_des.norm(dim=-1)
+    direction = v_des / speed_des.clamp(min=1e-6).unsqueeze(-1)
+    moving = _saturated_tracking((v * direction).sum(dim=-1), speed_des, std)
+    standing = torch.exp(-torch.square(v / std).sum(dim=-1))
+    return torch.where(speed_des > zero_command_threshold, moving, standing)
+
+
+def track_ang_vel_saturated(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    std: float = 1.0,
+    zero_command_threshold: float = 0.05,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """r_av: same form as :func:`track_lin_vel_saturated` for the yaw rate."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    w = asset.data.root_ang_vel_b.torch[:, 2]
+    w_des = env.command_manager.get_command(command_name)[:, 2]
+    moving = _saturated_tracking(w * torch.sign(w_des), w_des.abs(), std)
+    standing = torch.exp(-torch.square(w / std))
+    return torch.where(w_des.abs() > zero_command_threshold, moving, standing)
+
+
+def lin_vel_orthogonal_exp(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    std: float = 1.0,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """r_lvo: ``exp(-3 |v_o / std|^2)`` for the planar velocity orthogonal to the commanded direction."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    v = asset.data.root_lin_vel_b.torch[:, :2]
+    v_des = env.command_manager.get_command(command_name)[:, :2]
+    direction = v_des / v_des.norm(dim=-1, keepdim=True).clamp(min=1e-6)
+    v_orthogonal = v - (v * direction).sum(dim=-1, keepdim=True) * direction
+    return torch.exp(-3.0 * torch.square(v_orthogonal / std).sum(dim=-1))
+
+
+def body_motion(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
+    """r_b magnitude: ``1.25 v_z^2 + 0.4 |w_x| + 0.4 |w_y|``."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    v_z = asset.data.root_lin_vel_b.torch[:, 2]
+    w_xy = asset.data.root_ang_vel_b.torch[:, :2]
+    return 1.25 * torch.square(v_z) + 0.4 * w_xy.abs().sum(dim=-1)
+
+
+def foot_clearance(
+    env: ManagerBasedRLEnv, sensor_names: list[str], threshold: float, action_name: str = "joint_pos"
+) -> torch.Tensor:
+    """r_fc magnitude: number of swing feet (leg phase in [0, pi)) whose highest surrounding terrain sample lies
+    more than ``threshold`` below the foot. ``sensor_names`` follow the CPG's leg order."""
+    action: CPGJointPositionAction = env.action_manager.get_term(action_name)
+    swing = action.phase < math.pi
+    count = torch.zeros(env.num_envs, device=env.device)
+    for leg, name in enumerate(sensor_names):
+        sensor: RayCaster = env.scene.sensors[name]
+        heights = sensor.data.ray_hits_w.torch[..., 2] - sensor.data.pos_w.torch[:, 2:3]
+        heights = torch.nan_to_num(heights, nan=0.0, posinf=0.0, neginf=-1.0e3)
+        count += ((heights.max(dim=-1).values < -threshold) & swing[:, leg]).float()
+    return count
+
+
+def any_contact(env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, threshold: float) -> torch.Tensor:
+    """r_co magnitude: 1 if any selected body has a contact force above ``threshold`` [N], else 0."""
+    sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    forces = sensor.data.net_normal_forces_w_history.torch[:, :, sensor_cfg.body_ids]
+    return (torch.linalg.norm(forces, dim=-1).amax(dim=1) > threshold).any(dim=1).float()
+
+
+class joint_acc_policy_rate(ManagerTermBase):
+    """r_j acceleration part: ``sum qdd^2`` with ``qdd`` the change of joint velocity over one policy step.
+
+    The solver's own acceleration is measured at the 200 Hz physics rate, where contacts make it far larger than
+    the 50 Hz control rate of the paper's policy sees. The first step after a reset counts as zero.
+    """
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        asset: Articulation = env.scene[cfg.params.get("asset_cfg", SceneEntityCfg("robot")).name]
+        self._prev = asset.data.joint_vel.torch.clone()
+        self._fresh = torch.ones(env.num_envs, dtype=torch.bool, device=env.device)
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> None:
+        self._fresh[slice(None) if env_ids is None else env_ids] = True
+
+    def __call__(self, env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
+        asset: Articulation = env.scene[asset_cfg.name]
+        vel = asset.data.joint_vel.torch[:, asset_cfg.joint_ids]
+        acc = (vel - self._prev[:, asset_cfg.joint_ids]) / env.step_dt
+        acc[self._fresh] = 0.0
+        self._prev = asset.data.joint_vel.torch.clone()
+        self._fresh[:] = False
+        return torch.square(acc).sum(dim=1)
+
+
+class action_second_difference_l2(ManagerTermBase):
+    """Second-order part of r_s for any action: ``sum (a_t - 2 a_{t-1} + a_{t-2})^2``.
+
+    High-frequency jitter, where the action flips sign every step, scores four times its first difference. Before
+    the first actions of an episode the history is zero, as in the action manager's ``prev_action``.
+    """
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self._prev_prev = torch.zeros_like(env.action_manager.action)
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> None:
+        self._prev_prev[slice(None) if env_ids is None else env_ids] = 0.0
+
+    def __call__(self, env: ManagerBasedRLEnv) -> torch.Tensor:
+        manager = env.action_manager
+        second = manager.action - 2.0 * manager.prev_action + self._prev_prev
+        # in place: a new tensor made under torch.inference_mode() could not be reset outside it
+        self._prev_prev.copy_(manager.prev_action)
+        return torch.square(second).sum(dim=1)
+
+
+def joint_upper_threshold_l2(
+    env: ManagerBasedRLEnv, threshold: float, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
+) -> torch.Tensor:
+    """r_jc magnitude: ``sum (q - q_th)^2`` over the selected joints where ``q > q_th``."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    excess = (asset.data.joint_pos.torch[:, asset_cfg.joint_ids] - threshold).clamp(min=0.0)
+    return torch.square(excess).sum(dim=-1)
+
+
+def joint_lower_threshold_l2(
+    env: ManagerBasedRLEnv, threshold: float, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")
+) -> torch.Tensor:
+    """r_jc magnitude for knees that bend forward: ``sum (q_th - q)^2`` over the selected joints where ``q < q_th``."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    excess = (threshold - asset.data.joint_pos.torch[:, asset_cfg.joint_ids]).clamp(min=0.0)
+    return torch.square(excess).sum(dim=-1)
+
+
+def cpg_phase_advance(env: ManagerBasedRLEnv, action_name: str = "joint_pos") -> torch.Tensor:
+    """Mean over legs of the positive part of the phase action, ``mean_l max(0, dphi_l / s)``.
+
+    Copied from ``forge/velocity/a2_velocity/mdp/rewards.py``. 0 at or below the base frequency; the phase action is
+    unbounded here (the A2 task clamps it to [-1, 1]), so the term grows linearly with the speed-up.
+    """
+    term: CPGJointPositionAction = env.action_manager.get_term(action_name)
+    return (term.delta_phase / term.cfg.phase_offset_scale).clamp(min=0.0).mean(dim=-1)
+
+
+def joint_target_smoothness(env: ManagerBasedRLEnv, action_name: str = "joint_pos") -> torch.Tensor:
+    """r_s magnitude: squared first and second differences of the joint position targets [rad^2]."""
+    term: CPGJointPositionAction = env.action_manager.get_term(action_name)
+    first = term.processed_actions - term.prev_joint_targets
+    second = term.processed_actions - 2.0 * term.prev_joint_targets + term.prev_prev_joint_targets
+    return torch.square(first).sum(dim=-1) + torch.square(second).sum(dim=-1)
+
+
+def feet_slip_l2(
+    env: ManagerBasedRLEnv,
+    sensor_cfg: SceneEntityCfg,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+    threshold: float = 1.0,
+) -> torch.Tensor:
+    """r_slip magnitude: ``sum |v_foot|^2`` over feet in contact."""
+    sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    asset: Articulation = env.scene[asset_cfg.name]
+    in_contact = sensor.data.net_forces_w.torch[:, sensor_cfg.body_ids].norm(dim=-1) > threshold
+    foot_vel = asset.data.body_lin_vel_w.torch[:, asset_cfg.body_ids]
+    return (torch.square(foot_vel).sum(dim=-1) * in_contact).sum(dim=-1)
