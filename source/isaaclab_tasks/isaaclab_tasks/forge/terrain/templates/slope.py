@@ -3,14 +3,14 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Rough slope: a one-direction incline ``z = tan(theta) x``, plain or with fractal roughness (climb and descent
-failures).
+"""Rough slope: a pit, an inverted square pyramid with the flat spawn platform at its bottom and walls of ``slope_deg``
+rising to the outer ground on all four sides, plain or with gentle hills (the ANYmal D lattice's rough terrain near its
+easy end, ``lattice.hills``) on top (climb and descent failures).
 
-The incline runs along the map's x axis, the difficulty axis. Every tile of a row has the same base profile and the
-generator lifts each row onto the previous one's top edge, so the rows form one continuous hillside that steepens
-with difficulty. A flat landing strip across the tile center (``platform_width`` wide) holds the spawns; robots walk
-up (+x) or down (-x) from it, or along the contour (y). With ``zone="slip"`` and gentler knobs it is the
-``slip_slope`` terrain (random foot slips).
+Every heading from the platform climbs, so a robot cannot walk along the contour and off the slope sideways (the
+user's choice, 2026-11-30, as for the stairs; it was a one-direction incline along x before). The walls run from the
+platform to the edge band and the outer ground is at z = 0, so tiles meet without a lift. With ``zone="slip"`` and a
+fixed angle it is the ``slip_slope`` terrain (random foot slips).
 """
 
 from __future__ import annotations
@@ -21,16 +21,19 @@ import numpy as np
 
 from isaaclab.utils import configclass
 
-from .common import Grid, Range, TerrainTemplateCfg, finish, height_field_template, lerp, rough, smoothstep
+from .common import Grid, Range, TerrainTemplateCfg, finish, height_field_template, lerp, smoothstep
+from .lattice import GENTLE, hills
 
 
-def incline(grid: Grid, cfg: RoughSlopeCfg, slope: float) -> np.ndarray:
-    """Base profile ``b(x)`` [m] on the tile grid: gradient ``slope`` (rise over run) everywhere except the landing
-    ``|x| < platform_width / 2`` (where ``b = 0``), blended in over ``blend_width``."""
-    s = slope * smoothstep((np.abs(grid.x) - cfg.platform_width / 2) / cfg.blend_width)
+def pit(grid: Grid, cfg: RoughSlopeCfg, slope: float) -> np.ndarray:
+    """Heights [m] of the pit: a profile ``b(c)`` of the Chebyshev distance ``c`` from the tile center, gradient
+    ``slope`` (rise over run) between the platform and the edge band, blended in and out over ``blend_width``, 0 at the
+    edge band and ``-depth`` on the platform."""
+    r = np.arange(0.0, grid.half.max() + grid.hs, grid.hs)
+    end = grid.half.min() - cfg.edge_width
+    s = slope * smoothstep((r - cfg.platform_width / 2) / cfg.blend_width) * smoothstep((end - r) / cfg.blend_width)
     b = np.concatenate([[0.0], np.cumsum((s[1:] + s[:-1]) / 2 * grid.hs)])
-    b -= b[np.argmin(np.abs(grid.x))]
-    return np.broadcast_to(b[:, None], grid.X.shape)
+    return np.interp(np.maximum(np.abs(grid.X), np.abs(grid.Y)), r, b - b[-1])
 
 
 def is_smooth(cfg: RoughSlopeCfg) -> bool:
@@ -39,13 +42,13 @@ def is_smooth(cfg: RoughSlopeCfg) -> bool:
 
 @height_field_template
 def slope_terrain(difficulty: float, cfg: RoughSlopeCfg) -> tuple[np.ndarray, np.ndarray]:
-    """Incline of ``slope_deg``, plus the fractal roughness on the tiles not in ``smooth_tiles``."""
+    """Pit with walls of ``slope_deg``, plus the hills on the tiles not in ``smooth_tiles``."""
     g = Grid(cfg, difficulty)
     slope_deg = lerp(cfg.slope_deg, difficulty)
-    base = incline(g, cfg, np.tan(np.radians(slope_deg)))
-    h = base if is_smooth(cfg) else base + rough(g, cfg, difficulty)
-    cfg.features = {"slope_deg": slope_deg, "smooth": is_smooth(cfg)}
-    return finish(g, h, cfg, base)
+    base = pit(g, cfg, np.tan(np.radians(slope_deg)))
+    h = base if is_smooth(cfg) else base + hills(g, cfg, difficulty)
+    cfg.features = {"slope_deg": slope_deg, "smooth": is_smooth(cfg), "depth": float(-base.min())}
+    return finish(g, h, cfg)
 
 
 @configclass
@@ -54,10 +57,9 @@ class RoughSlopeCfg(TerrainTemplateCfg):
     difficulty_range: Range | None = (0.0, 1.0)
     """The rows span the full ``slope_deg`` range: 0 deg at the first row, 45 deg at the last."""
     slope_deg: Range = (0.0, 45.0)
-    """Incline angle [deg]."""
+    """Wall angle [deg]."""
     smooth_tiles: list = [0, 1]
-    """Tile columns with a plain incline; the other columns carry the fractal roughness below."""
-    unit_size: Range = (0.1, 0.25)
-    amplitude: Range = (0.02, 0.06)
-    fold_size: Range = (6.0, 4.0)
-    fold_amplitude: Range = (0.05, 0.25)
+    """Tile columns with plain walls; the other columns carry the gentle hills below."""
+    frequency: Range = GENTLE["frequency"]
+    hill_amplitude: Range = GENTLE["hill_amplitude"]
+    roughness: Range = GENTLE["roughness"]

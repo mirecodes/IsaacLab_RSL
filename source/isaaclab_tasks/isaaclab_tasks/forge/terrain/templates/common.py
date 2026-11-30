@@ -96,6 +96,15 @@ class TerrainTemplateCfg(HfTerrainBaseCfg):
     """Noise octaves from ``fold_size`` down to ``unit_size``, sizes and amplitudes in geometric progression (fractal
     noise, as in Minecraft-style terrain generators)."""
 
+    frequency: Range = (0.2, 0.2)
+    """Hills (``lattice.hills``): Perlin frequency [1/m] (ANYmal D lattice 0.2-1.0)."""
+
+    hill_amplitude: Range = (0.0, 0.0)
+    """Hills: Perlin amplitude [m] (ANYmal D lattice 0.2-3.0 x A2_SCALE; the Perlin value lies within about +-1)."""
+
+    roughness: Range = (0.0, 0.0)
+    """Hills: half range [m] of the uniform roughness on a 0.2 m grid (ANYmal D lattice 0-0.05 x A2_SCALE)."""
+
 
 def height_field_template(func):
     """:func:`~isaaclab.terrains.height_field.utils.height_field_to_mesh` with a linearly extrapolated instead of a

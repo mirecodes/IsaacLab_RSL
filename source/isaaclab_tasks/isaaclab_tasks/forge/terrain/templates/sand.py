@@ -3,7 +3,8 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Sand field: rough hardpan with lowered sand patches (sinking, lift-off failure).
+"""Sand field: a hardpan of gentle hills (the ANYmal D lattice's rough terrain near its easy end, ``lattice.hills``)
+with lowered sand patches (sinking, lift-off failure).
 
 The patches form a patchwork: the tile is cut into an irregular grid (random column widths and row heights), and a
 random share of the cells holds a rectangle inset from the cell by a random margin, so the patches vary in size and
@@ -20,7 +21,8 @@ import numpy as np
 
 from isaaclab.utils import configclass
 
-from .common import Grid, Range, TerrainTemplateCfg, finish, height_field_template, lerp, noise, smoothstep, upto
+from .common import Grid, Range, TerrainTemplateCfg, finish, height_field_template, lerp, smoothstep, upto
+from .lattice import GENTLE, hills
 
 RIM = 0.35
 """Reach [m] of the flattened hardpan around a patch (0.05 m footprint margin plus a 0.3 m blend)."""
@@ -36,11 +38,11 @@ def partition(rng: np.random.Generator, lo: float, hi: float, cell: Range) -> np
 @height_field_template
 def sand_field_terrain(difficulty: float, cfg: SandFieldCfg) -> tuple[np.ndarray, np.ndarray]:
     """Around each patch the hardpan is flattened to the patch's surface level ``s`` (so the slab top meets the
-    hardpan without a step); inside it is lowered by ``sand_depth`` keeping half its roughness, so the sinkage
+    hardpan without a step); inside it is lowered by ``sand_depth`` keeping half its relief, so the sinkage
     depends on where the foot lands. Patches keep ``2 x RIM`` apart, so no flattened rim reaches another patch."""
     g = Grid(cfg, difficulty)
-    rough = noise(g, lerp(cfg.unit_size, difficulty), lerp(cfg.amplitude, difficulty), cfg.interp_order)
-    h = g.fade * rough
+    rough = hills(g, cfg, difficulty)
+    h = rough.copy()
     lim = g.half - cfg.edge_width
     xs, ys = partition(g.rng, -lim[0], lim[0], cfg.cell_size), partition(g.rng, -lim[1], lim[1], cfg.cell_size)
     keep = cfg.platform_width / 2 + 0.3
@@ -81,8 +83,9 @@ def sand_field_terrain(difficulty: float, cfg: SandFieldCfg) -> tuple[np.ndarray
 class SandFieldCfg(TerrainTemplateCfg):
     function: Callable = sand_field_terrain
     zone: str = "sand"
-    unit_size: Range = (0.2, 0.4)
-    amplitude: Range = (0.02, 0.06)
+    frequency: Range = GENTLE["frequency"]
+    hill_amplitude: Range = GENTLE["hill_amplitude"]
+    roughness: Range = GENTLE["roughness"]
     cell_size: Range = (1.2, 4.5)
     """Side [m] of the patchwork cells, uniform per column and per row (not interpolated)."""
     sand_prob: Range = (0.25, 0.45)

@@ -13,18 +13,23 @@ import gymnasium as gym
 
 TERRAINS = (
     "rough_field",
-    "pit_field",
-    "stub_field",
+    "boxes",
+    "grid_steps",
+    "rough_discrete",
+    "large_steps",
+    "stairs",
+    "random_stairs",
     "rough_slope",
-    "rough_stairs",
-    "slip_slope",
-    "slip_field",
     "ice_field",
+    "slip_field",
+    "slip_slope",
     "sand_field",
-    "gravel_field",
     "crust_collapse",
 )
 """Terrain types: the keys of ``world_cfg.default_terrains``, listed here so that registration imports nothing."""
+
+LEGACY_TERRAINS = ("pit_field", "stub_field", "rough_stairs", "gravel_field")
+"""Harsh World types out of the catalog but still registered: the keys of ``world_cfg.legacy_terrains``."""
 
 AGENTS = "isaaclab_tasks.forge.velocity.a2_velocity.agents.rsl_rl_ppo_cfg"
 RUNNERS = {"A2Robust": "A2RobustTeacherPPORunnerCfg", "A2Energy": "A2EnergyTeacherRoughPPORunnerCfg"}
@@ -44,7 +49,7 @@ def _env_cfg_entry_point(terrain: str, policy: str):
     return make
 
 
-for _terrain in TERRAINS:
+for _terrain in (*TERRAINS, *LEGACY_TERRAINS):
     for _policy, _runner in RUNNERS.items():
         gym.register(
             id=task_id(_terrain, _policy),

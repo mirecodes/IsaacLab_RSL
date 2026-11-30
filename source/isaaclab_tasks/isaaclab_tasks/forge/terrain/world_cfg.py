@@ -7,7 +7,10 @@
 
 * A map holds one terrain type: ``num_levels`` difficulty rows x ``tiles_per_level`` tiles of that type.
 * Template knobs are ``(min, max)`` pairs interpolated by the tile difficulty (see ``templates/common.py``).
-* Defaults follow the Harsh World spec; ``REPORT.md`` lists every value that differs and why.
+* Terrain types (geometry, difficulty sets the shape) come from the ANYmal D lattice terrains (``templates/lattice.py``);
+  event types put gentle hills under one runtime event (slip, ice, sand, crusts), the difficulty setting the event.
+  Legacy types (the Harsh World's pits, stubs, stairs and gravel) still build but are not in the catalog.
+* ``REPORT.md`` lists every value and why.
 """
 
 from __future__ import annotations
@@ -19,8 +22,16 @@ from isaaclab.utils import configclass
 from .mdp.generator import TerrainGridGeneratorCfg
 from .templates.common import TerrainTemplateCfg
 from .templates.gravel_field import GravelFieldCfg, stone_shape
+from .templates.lattice import (
+    GENTLE,
+    BoxesCfg,
+    GridStepsCfg,
+    HillsCfg,
+    LargeStepsCfg,
+    PyramidStairsCfg,
+    RoughDiscreteCfg,
+)
 from .templates.pit_field import PitFieldCfg
-from .templates.rough_field import RoughFieldCfg
 from .templates.sand import SandFieldCfg
 from .templates.slope import RoughSlopeCfg
 from .templates.stairs import RoughStairsCfg
@@ -36,33 +47,46 @@ A2_NOMINAL_FOOT_LOAD = 40.07 * 9.81 / 4
 def default_terrains() -> dict:
     """The terrain catalog: name -> template cfg. Keep the keys equal to ``TERRAINS`` in ``__init__.py``."""
     return {
-        # generic uneven ground: fine bumps on rolling folds
-        "rough_field": RoughFieldCfg(),
+        # -- terrain: the difficulty sets the shape (ANYmal D lattice terrains, x A2_SCALE)
+        # harsh ground: Perlin hills plus roughness (the lattice's rough)
+        "rough_field": HillsCfg(),
+        # steps: random boxes, square cells of random height, terraces, two-level steps
+        "boxes": BoxesCfg(),
+        "grid_steps": GridStepsCfg(),
+        "rough_discrete": RoughDiscreteCfg(),
+        "large_steps": LargeStepsCfg(),
+        # stairs: a pit of steps climbing away from the platform on all sides; random: per-step N(1, 0.2) factors
+        "stairs": PyramidStairsCfg(),
+        "random_stairs": PyramidStairsCfg(random_scale=0.2),
+        # climb / descent on a 0-45 deg incline (rows), plain or with gentle hills (tiles)
+        "rough_slope": RoughSlopeCfg(),
+        # slippery: a checkerboard of icy cells on gentle hills; the difficulty sets only the ice's friction
+        # (``SlipCfg.ice_field_mu``)
+        "ice_field": HillsCfg(zone="ice", **GENTLE),
+        # -- events on gentle ground: the difficulty sets the event
+        # random foot slips (one stance each)
+        "slip_field": HillsCfg(zone="slip", **GENTLE),
+        # random foot slips on a fixed 15 deg incline (chosen here) with gentle hills
+        "slip_slope": RoughSlopeCfg(zone="slip", difficulty_range=None, slope_deg=(15.0, 15.0)),
+        # sinking, lift-off failure, whole-body sinkage
+        "sand_field": SandFieldCfg(),
+        # support lost right after touchdown (sand with collapsing crust patches)
+        "crust_collapse": SandFieldCfg(crust_prob=0.4),
+    }
+
+
+def legacy_terrains() -> dict:
+    """Harsh World types kept buildable (``IsaacContrib-Terrain-<Type>-...`` and the surveillance tasks) but out of
+    the catalog. Keep the keys equal to ``LEGACY_TERRAINS`` in ``__init__.py``."""
+    return {
         # foot traps, trips
         "pit_field": PitFieldCfg(),
         # toe stubbing on bumps below the scanner resolution
         "stub_field": StubFieldCfg(),
-        # climb / descent failures on a 0-45 deg incline, plain or rough
-        "rough_slope": RoughSlopeCfg(),
         # missed steps, edge catches on 0-45 deg stairs, clean or uneven
         "rough_stairs": RoughStairsCfg(),
-        # random slips on a gentler incline (difficulty rows 0.4-1.0: 18-30 deg), fine roughness only
-        "slip_slope": RoughSlopeCfg(
-            zone="slip", difficulty_range=None, slope_deg=(10.0, 30.0), amplitude=(0.0, 0.03), fold_amplitude=(0.0, 0.0)
-        ),
-        # random foot slips (one stance each) on generic uneven ground: rough_field's template on the slip zone
-        "slip_field": RoughFieldCfg(zone="slip"),
-        # a checkerboard of icy cells on gentle ground: rough_field's easiest end at every difficulty, so that the
-        # difficulty sets only the friction of the ice (``SlipCfg.ice_field_mu``)
-        "ice_field": RoughFieldCfg(
-            zone="ice", unit_size=(0.1, 0.1), amplitude=(0.02, 0.02), fold_size=(8.0, 8.0), fold_amplitude=(0.1, 0.1)
-        ),
-        # sinking, lift-off failure, whole-body sinkage
-        "sand_field": SandFieldCfg(),
         # support tilting under the foot (loose, mostly flat stones), kicked stones
         "gravel_field": GravelFieldCfg(),
-        # support lost right after touchdown (sand with collapsing crust patches)
-        "crust_collapse": SandFieldCfg(crust_prob=0.4),
     }
 
 
@@ -182,8 +206,8 @@ class TerrainWorldCfg:
 
     terrain: str = "rough_field"
     """Terrain type: a key of :attr:`terrains`."""
-    terrains: dict = default_terrains()
-    """Name -> template cfg (edit a template's knobs here)."""
+    terrains: dict = {**default_terrains(), **legacy_terrains()}
+    """Name -> template cfg, the catalog and the legacy types (edit a template's knobs here)."""
 
     seed: int = 42
     """Seed of the terrain, spawns, and commands. ``collect.py --seed`` overrides it."""

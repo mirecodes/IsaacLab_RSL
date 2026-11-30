@@ -1,7 +1,8 @@
 # Terrain templates
 
-**Gym IDs:** `IsaacContrib-Terrain-<Type>-A2{Robust,Energy}`, `<Type>` ∈ `RoughField`, `PitField`, `StubField`,
-`RoughSlope`, `RoughStairs`, `SlipSlope`, `SlipField`, `IceField`, `SandField`, `GravelField`, `CrustCollapse` (22 tasks)
+**Gym IDs:** `IsaacContrib-Terrain-<Type>-A2{Robust,Energy}`, `<Type>` ∈ `RoughField`, `Boxes`, `GridSteps`,
+`RoughDiscrete`, `LargeSteps`, `Stairs`, `RandomStairs`, `RoughSlope`, `IceField`, `SlipField`, `SlipSlope`, `SandField`,
+`CrustCollapse`, and the legacy `PitField`, `StubField`, `RoughStairs`, `GravelField` (34 tasks)
 **Base:** `A2RobustTeacherEnvCfg`, `A2EnergyTeacherRoughEnvCfg` (`velocity/a2_velocity`), with their runner cfgs ·
 **Copied from:** `a2_velocity/mdp/events.py:randomize_foot_friction` (the Newton friction binding) ·
 **Sources:** "Harsh World 구현 명세서 — fault 관측용 지형" (2026-10-24)
@@ -52,8 +53,8 @@ Networks: the trained tasks' (unchanged).
 | Path | Content |
 | --- | --- |
 | `templates/common.py` | `TerrainTemplateCfg` (shared knobs), `height_field_template` (decorator), `Grid` (tile pixels, masks, seeded RNG), `finish`, shared feature generators (noise, fractal `rough`, pits, trenches, stubs) |
-| `templates/<type>.py` | one terrain-generation algorithm and its cfg (`rough_field`, `pit_field`, `stub_field`, `slope`, `stairs`, `sand`, `gravel_field`) |
-| `world_cfg.py` | `default_terrains()` (the catalog: name → template cfg), `TerrainWorldCfg` (grid, spawn, commands) and the physics cfgs (slip, sand, collapse, rocks) |
+| `templates/<type>.py` | one terrain-generation algorithm and its cfg: `lattice` (the ANYmal D lattice terrains: `hills`, rough discrete, large steps, boxes, grid steps), `slope`, `sand`; legacy `rough_field` (fractal field, ground of `gravel_field`), `pit_field`, `stub_field`, `stairs`, `gravel_field` |
+| `world_cfg.py` | `default_terrains()` (the catalog: name → template cfg), `legacy_terrains()`, `TerrainWorldCfg` (grid, spawn, commands) and the physics cfgs (slip, sand, collapse, rocks) |
 | `mdp/generator.py` | grid generator, importer (slabs, robot spread), `TerrainMap`, map description |
 | `mdp/events.py` | the runtime physics event |
 | `env_cfg.py` | `apply_terrain`: a trained task's env cfg → a terrain map; one env cfg per policy |
@@ -89,28 +90,52 @@ Adding a type: a module in `templates/`, an entry in `default_terrains()`, its n
 Tiles are `tile_size` = 24 m squares on a 5 x 5 grid (120 x 120 m): row `i` has difficulty
 `d_i = 0.4 + 0.6 i / (num_levels - 1)` (0.4, 0.55, 0.7, 0.85, 1.0), and each row holds `tiles_per_level` = 5 tiles.
 A template may set its own `difficulty_range`: the inclines use (0, 1), so their rows are 0, 11.25, 22.5, 33.75 and
-45 deg. Rows run along x, so an incline map is one hillside rising along x (55 m in total for `rough_slope`). The
+45 deg. The legacy `rough_stairs` rows run along x as one hillside rising along x; the generator lifts each row onto
+the previous one (the pits of `rough_slope` and `stairs` end at z = 0 and need no lift). The
 outer border (5 m) continues the height of each edge pixel outward instead of sitting at z = 0.
 `num_envs = 5 x 5 x 4 = 100`; the robots of a column cycle through the rows, so each tile gets 4. Resets return a robot to its own tile's platform (offset `U(±0.57 m)²`, yaw
 `U(±π)`, at rest, base 0.45 m above it). Episode 60 s.
 
 ### 3.3 Terrain types
 
+Since 2026-11-30 the catalog has two groups (the user's design). **Terrain** types take the ANYmal D lattice terrains
+(`forge/velocity/anymal_d_robust/mdp/terrains.py`, Miki et al. 2022 S4) and let the difficulty set the shape;
+**event** types put gently rolling hills under one runtime event and let the difficulty set the event. The lattice
+gives each type independent parameter lists; here one difficulty moves all of a type's knobs together from the
+lattice's easy end to a hard end, with rows d = 0, 0.25, 0.5, 0.75, 1 (`difficulty_range` (0, 1)). Heights and lengths
+are the ANYmal D values x `A2_SCALE` = 0.867 (as the A2 lattice task); frequencies and box sides are kept. `hills` is
+`A Perlin(f) + U(-r, r)` with the lattice task's own `perlin` (single octave, about ±1, `f` in cycles per meter) and
+`U(-r, r)` on a 0.2 m grid interpolated linearly; boxes and cells are rasterized onto the 0.03 m height field.
+`GENTLE` (`lattice.py`, chosen here near the lattice's easy end): f 0.4, A 0.17 m, r 2.2 cm, about 0.25 m from top to
+bottom and 10 deg slopes.
+
+| Group | Type | Template | Zone | Geometry (d = 0 → 1) |
+| --- | --- | --- | --- | --- |
+| terrain | `rough_field` | `lattice.py` (`HillsCfg`) | rigid | lattice `rough`: f 0.2 → 0.6 1/m, A 0.17 → 0.78 m, r 0 → 4.3 cm (1.4 m relief, p95 slope 42 deg at d = 1). The hard end stops where `anymal_d_smooth_s0` still crossed a third of the lattice tiles (f 0.6, A 0.9 m on ANYmal); beyond it almost none |
+| terrain | `boxes` | `lattice.py` | rigid | lattice `boxes`: 10 → 40 boxes per 64 m², sides U(0.4, 1.5) m, height U(0.5, 1) x 4 → 22 cm, random yaw, clear of the edge band and the platform by half the largest diagonal |
+| terrain | `grid_steps` | `lattice.py` | rigid | lattice `grid_steps`: square cells 0.61 → 0.17 m, each U(0, 4 → 35 cm) high |
+| terrain | `rough_discrete` | `lattice.py` | rigid | lattice `rough_discrete`: hills (f 0.5, A 0.26 → 0.87 m, no roughness) rounded to multiples of 1.7 → 17 cm |
+| terrain | `large_steps` | `lattice.py` | rigid | lattice `large_steps`: two levels, up where the Perlin noise (f 0.2 → 0.4) is positive, 0 → 35 cm apart (flat at d = 0) |
+| terrain | `stairs` | `lattice.py` (`PyramidStairsCfg`) | rigid | lattice standard stairs: a square pyramid around the 3 m platform, risers 0.9 → 19 cm, treads 0.87 → 0.22 m, up to 0.25 m before the edge band as on the lattice's tile (a 9.25 m flight on the 24 m tile: at d = 1, 42 steps and about 8 m from platform to ground; the user widened it from the lattice's 2.4 m pyramid); a pit: the steps climb away from the platform on all four sides, so a robot cannot leave them sideways (the user kept only the lattice's climbing direction; `down_tiles` still puts the platform on top). The lattice's open and ledged stairs need space under a tread, which a height field cannot hold |
+| terrain | `random_stairs` | `lattice.py` (`PyramidStairsCfg`) | rigid | `stairs` with each step's riser and tread x N(1, 0.2), clipped to [0.4, 1.6] (lattice random stairs) |
+| terrain | `rough_slope` | `slope.py` | rigid | a pit: inverted square pyramid with the 3 m platform at its bottom and walls of `slope_deg` 0–45 deg rising to the edge band on all four sides (blended over 1 m at both ends; 8.5 m deep at 45 deg), so every heading climbs; columns in `smooth_tiles` (0, 1) plain, the others with `GENTLE` hills. Until 2026-11-30 a one-direction incline along x, rows chained into one hillside |
+| terrain | `ice_field` | `lattice.py` (`HillsCfg`) | ice | `GENTLE` hills; the difficulty sets only the friction of the checkerboard ice (§3.4) |
+| event | `slip_field` | `lattice.py` (`HillsCfg`) | slip | `GENTLE` hills; random single-foot slips (§3.4) |
+| event | `slip_slope` | `slope.py` | slip | the `rough_slope` pit with walls fixed at 15 deg (chosen here, 2.6 m deep), `GENTLE` hills on the rough columns; random slips |
+| event | `sand_field` | `sand.py` | sand | `GENTLE` hills as the hardpan; patchwork of patches: the tile is cut into an irregular grid (cells 1.2–4.5 m per column and row), 25–45 % of the cells hold a rectangle inset by 0.4 + U(0, 0.6) m per side; each patch flattened to its mean level `s` around the slab footprint, interior lowered by `sand_depth` keeping half the relief, 0.1 m ramp |
+| event | `crust_collapse` | `sand.py` | sand | `sand_field` with 40 % crust patches |
+
+**Legacy** (`legacy_terrains()`, `LEGACY_TERRAINS`): the Harsh World types out of the catalog, still registered and
+built (tests, surveillance tasks), unchanged.
+
 | Type | Template | Zone | Geometry |
 | --- | --- | --- | --- |
-| `rough_field` | `rough_field.py` | rigid | fractal value noise: `octaves` = 4 layers from rolling folds (`fold_size` 8→4 m, ±0.1–0.4 m) down to fine bumps (`unit_size` 0.1–0.2 m, ±2–5 cm, facets), sizes and amplitudes in geometric progression; each layer fades in over half its wavelength from the edge band and platform |
 | `pit_field` | `pit_field.py` | rigid | uniform heights on a grid of `unit_size`, linearly interpolated (facets), conical pits (`h -= depth (1 - ρ/r)`, raised rim), V-trenches |
 | `stub_field` | `stub_field.py` | rigid | ±1 cm ground, spherical domes `h += H sqrt(1 - (ρ/r)²)` (r ≤ 5 cm), half-cylinder roots |
-| `rough_slope` | `slope.py` | rigid | one-direction incline `b(x)` of `slope_deg` 0–45 deg along x through a 3 m flat landing (spawn), blended over 1 m; columns in `smooth_tiles` (0, 1) plain, the others with the fractal roughness (folds ±5–25 cm) |
 | `rough_stairs` | `stairs.py` | rigid | one-direction stairs at `slope_deg` 0–45 deg: tread `step_width` 0.35→0.25 m, riser `tread x tan θ` (0.25 m at 45 deg), up along +x and down along -x from the landing; rough columns: treads `U(0.8, 1.2)` (rescaled to the clean flight's length), step edges eroded (`edge_jitter` ≤ 8 cm), ≤ 3 cm noise |
-| `slip_slope` | `slope.py` | slip | incline of 18–30 deg (d 0.4–1.0), fine noise ≤ 3 cm on the rough columns, no folds |
-| `slip_field` | `rough_field.py` | slip | `rough_field`'s ground at the same difficulties |
-| `ice_field` | `rough_field.py` | ice | `rough_field` fixed at its easiest end at every difficulty (bumps ±2 cm of 0.1 m, folds ±0.1 m of 8 m), so the difficulty sets only the ice friction (§3.4) |
-| `sand_field` | `sand.py` | sand | rough hardpan; patchwork of patches: the tile is cut into an irregular grid (cells 1.2–4.5 m per column and row), 25–45 % of the cells hold a rectangle inset by 0.4 + U(0, 0.6) m per side; each patch flattened to its mean level `s` around the slab footprint, interior lowered by `sand_depth` keeping half the roughness, 0.1 m ramp |
-| `gravel_field` | `gravel_field.py` | rigid | `rough_field` ground with loose stones only (no static ones): 8 per robot, 10–45 cm, 80 % flat (all above 20 cm) (height 15–40 % of the length, flat top and bottom faces), width 50–90 % of the length, random hulls; resting on the bumps, they tilt when stepped on near an edge |
-| `crust_collapse` | `sand.py` | sand | `sand_field` with 40 % crust patches |
+| `gravel_field` | `gravel_field.py` | rigid | the old fractal `rough_field` ground (`rough_field.py`: 4 value-noise octaves from folds of 8→4 m, ±0.1–0.4 m, to bumps of 0.1–0.2 m, ±2–5 cm) with loose stones only: 8 per robot, 10–45 cm, 80 % flat (all above 20 cm) (height 15–40 % of the length, flat top and bottom faces), width 50–90 % of the length, random hulls; resting on the bumps, they tilt when stepped on near an edge |
 
-**Renders.** One middle-difficulty tile (row 2 of 5: d = 0.7, for the inclines d = 0.5 = 22.5 deg) of each type,
+**Renders** (2026-10-24, the Harsh World types; the 2026-11-30 types are not rendered here yet). One middle-difficulty tile (row 2 of 5: d = 0.7, for the inclines d = 0.5 = 22.5 deg) of each type,
 column 2 (a rough column for the inclines), seed 42, with the robust policy walking for 5 s, seen from the -x
 (downhill) side (Newton GL viewer, which draws the terrain blue and the sand slabs and rocks white; neighboring tiles
 of the same type show at the edges); for `gravel_field` a robot close-up instead (the stones stay within 3 m of
@@ -377,3 +402,15 @@ touched the stairs and slopes at the platform edge within 1 s); dynamic rocks 15
   0.04 / 0.05 so they tilt and rock instead of sliding. Static rock spawning, rock slots and the map's `rocks` list
   removed. Reason: stones to step on that wobble when loaded near an edge; a tile-wide field of dynamic stones would
   cost its full count per robot (MuJoCo-Warp worlds). Verified on Euler (§5.1); the real-time factor drops to 0.94.
+- 2026-11-30: catalog rebuilt on the ANYmal D lattice terrains (the user's design, §3.3). Terrain types: `rough_field`
+  = lattice hills (was the fractal field), new `boxes`, `grid_steps`, `rough_discrete`, `large_steps`, and (the
+  user's follow-ups) the lattice's pyramid `stairs` and `random_stairs` widened to the edge band; stairs and
+  `rough_slope` / `slip_slope` are pits (platform at the bottom, climbing on all sides) so a robot cannot leave them
+  sideways; surveillance spawns on them like on flat maps (no longer `INCLINES`)
+  (`templates/lattice.py`), `rough_slope` with gentle hills instead of fractal roughness, `ice_field` on gentle hills.
+  Event types on gentle hills: `slip_field`, `slip_slope` (now a fixed 15 deg), `sand_field` and `crust_collapse` (hills
+  as the hardpan). `pit_field`, `stub_field`, `rough_stairs` and `gravel_field` moved to `legacy_terrains()`: still
+  registered and built, out of `TERRAINS`. Surveillance registers the legacy types too; its `rough_field` stress tiers
+  (fractal knobs) were removed and `apply_stress` now rejects knobs a map does not have. Verified on Euler: 35 terrain
+  tests and the surveillance tests pass, every map builds in about 20 s. Maps (and so results) of `rough_field`,
+  `rough_slope`, `slip_*`, `ice_field`, `sand_field` and `crust_collapse` differ from earlier runs of the same names.
