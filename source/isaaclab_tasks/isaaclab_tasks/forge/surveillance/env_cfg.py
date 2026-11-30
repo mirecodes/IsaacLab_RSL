@@ -30,8 +30,9 @@ LEVELS = 3
 """The first difficulty rows of the full map that are kept."""
 FULL_LEVELS = 5
 """Rows of the full terrain map (``TerrainWorldCfg.num_levels``), whose difficulties rows 1-3 keep."""
-INCLINES = ("rough_slope", "rough_stairs", "slip_slope")
-"""One-direction inclines rising along +x: robots face up or down them and are not turned."""
+INCLINES = ("rough_stairs",)
+"""One-direction inclines rising along +x: robots face up or down them and are not turned. (``rough_slope`` and
+``slip_slope`` are pits since 2026-11-30: every heading climbs, so they spawn like the flat maps.)"""
 INCLINE_YAW = math.radians(15.0)
 """Largest spawn yaw [rad] off the incline's +x / -x direction (the user's request: within about 15 deg)."""
 TRIGGERS = {
@@ -73,11 +74,8 @@ def _then_last(values: tuple) -> tuple:
 
 
 STRESS = {
-    "rough_field": {
-        "amplitude": ((0.04, 0.10), (0.06, 0.15), (0.08, 0.20)),
-        "fold_amplitude": ((0.2, 0.7), (0.3, 1.0), (0.4, 1.4)),
-        "fold_size": ((8.0, 4.0), (6.0, 3.0), (5.0, 2.5)),
-    },
+    # (2026-11-30: the rough_field tiers set the fractal Harsh World field's knobs; rough_field is now the ANYmal D
+    # lattice's hills, so they were removed)
     "pit_field": {
         "pit_density": ((1.0, 3.0), (2.0, 5.0), (3.0, 8.0)),
         "pit_radius": ((0.08, 0.20), (0.10, 0.25), (0.12, 0.30)),
@@ -153,7 +151,10 @@ def apply_stress(world: TerrainWorldCfg, level: int) -> None:
     """Tier ``level`` (from 1) of :data:`STRESS` on the map of ``world.terrain``."""
     for knob, values in STRESS[world.terrain].items():
         section, _, name = knob.rpartition(".")
-        setattr(getattr(world, section) if section else world.terrains[world.terrain], name, values[level - 1])
+        target = getattr(world, section) if section else world.terrains[world.terrain]
+        if not hasattr(target, name):
+            raise AttributeError(f"Stress knob '{knob}' does not exist on the '{world.terrain}' map.")
+        setattr(target, name, values[level - 1])
 
 
 def deploy_world(terrain: str, hard: bool = False, stress: int = 0) -> TerrainWorldCfg:

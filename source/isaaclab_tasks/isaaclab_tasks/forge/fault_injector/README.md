@@ -66,6 +66,9 @@ drawn from a `torch.Generator` seeded with `seed` (default: the env seed), so a 
 - **Torque-constant loss (`kt_loss`, 2026-10-26)**: the same torque law as a power loss (gain and limit scaled by
   $h$); only the current reading differs, which a detector with a motor-current input sees. Its $h$ comes from the
   same uniform draw as the power-loss one, so seeds without `kt_loss` give the schedules of earlier datasets.
+- **LSTM actuator net** (2026-11-28, ANYmal D): `FaultyActuatorNetLSTM` puts the same health on the ANYdrive LSTM
+  net's clipped output (torque and torque limit scaled by $h$); `add_motor_faults` picks it for an
+  `ActuatorNetLSTMCfg` group (ANYmal: `actuator="legs"`). Both classes share `FaultyActuatorMixin`.
 - **Not implemented** (spec "cfg hook only"): recovery (`recover_prob`) and several faulty joints
   (`max_faulty_joints`). Add them in `MotorFaultInjector.reset` / `__call__` when a study needs them; the labels
   (`fault_mask` per joint) already allow several joints.
@@ -174,6 +177,10 @@ that saw the anchor (as `onset_step` of the motor fault), `escape_step` the firs
 - **Stick in contact only**: a foot caught mid-swing is not a stuck foot.
 - **Not implemented**: several stuck events per episode, a stuck duration limit. Add them in `FootStuckInjector`
   when a study needs them.
+- **Old GPUs** (2026-11-30): the batched `torch.linalg.solve` of `apply_anchor` has no kernel for compute
+  capability below 8 in this torch build (RTX 2080 Ti: "no kernel image is available"); `_solve` uses Gaussian
+  elimination with partial pivoting in plain tensor ops there (`_gauss_solve`, 6 x 6 and 18 x 18 systems; matches
+  `torch.linalg.solve` to 1e-5). A CPU round trip per physics step was tried first and crawled in a 4-CPU slot.
 
 ### Check (foot stuck)
 

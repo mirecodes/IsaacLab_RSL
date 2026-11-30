@@ -45,6 +45,26 @@ from isaaclab_rl.entrypoints.common import (  # noqa: E402
 from isaaclab_tasks.utils import resolve_task_config  # noqa: E402
 
 
+def stream_segment(collection: str, meta: dict, spec: str) -> dict:
+    """Base pose and joint positions of one robot, frames [START, END) of the stream chunks (``NAME:ROBOT:START:END``).
+
+    The chunks hold ``num_frames`` frames each (``collect.py --stream_s``), so a segment may span two of them.
+    """
+    _, robot, start, end = spec.split(":")
+    robot, start, end = int(robot), int(start), int(end)
+    n = meta["num_frames"]
+    parts = {"root_pos_w": [], "root_quat_w": [], "joint_pos": []}
+    for chunk in range(start // n, (end - 1) // n + 1):
+        z = np.load(os.path.join(collection, "stream", f"{chunk:05d}.npz"))
+        a, b = max(start - chunk * n, 0), min(end - chunk * n, n)
+        for k in parts:
+            parts[k].append(z[k][robot, a:b].astype(np.float32))
+    data = {k: np.concatenate(v) for k, v in parts.items()}
+    # stored quaternions are float16: renormalize
+    data["root_quat_w"] /= np.linalg.norm(data["root_quat_w"], axis=-1, keepdims=True)
+    return data
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Render events saved by collect.py.")
     parser.add_argument("collection", help="Collection directory written by collect.py.")
@@ -55,6 +75,13 @@ def main() -> None:
     )
     parser.add_argument("--eye", type=float, nargs=3, default=(-1.0, -1.0, 0.6), help="Camera offset [m].")
     parser.add_argument("--triggers", action="store_true", help="The event-trigger windows (triggers/) instead.")
+    parser.add_argument(
+        "--segments",
+        nargs="*",
+        default=None,
+        help="Stream collections (collect.py --stream_s): NAME:ROBOT:START:END frame ranges of stream/, written to"
+        " <collection>/stream_videos/NAME.mp4.",
+    )
     render_args, argv = parser.parse_known_args(sys.argv[1:])
     collection = os.path.abspath(render_args.collection)
     with open(os.path.join(collection, "meta.json")) as f:
@@ -62,7 +89,9 @@ def main() -> None:
     # events, index.csv and videos of the failures, or of the trigger windows
     root = os.path.join(collection, "triggers") if render_args.triggers else collection
     events = render_args.events
-    if events is None:
+    if render_args.segments is not None:
+        events = render_args.segments
+    elif events is None:
         with open(os.path.join(root, "index.csv")) as f:
             rows = list(csv.DictReader(f))
         full = [r for r in rows if int(r["num_frames"]) == meta["num_frames"]]
@@ -105,9 +134,11 @@ def main() -> None:
             zeros_root = torch.zeros(1, 6, device=env.device)
             zeros_joint = torch.zeros(1, robot.num_joints, device=env.device)
             eye = np.array(render_args.eye)
-            os.makedirs(os.path.join(root, "videos"), exist_ok=True)
+            out_dir = os.path.join(root, "stream_videos" if render_args.segments is not None else "videos")
+            os.makedirs(out_dir, exist_ok=True)
             for event in events:
-                data = np.load(os.path.join(root, "events", f"{event:06d}.npz"))
+                data = stream_segment(root, meta, event) if render_args.segments is not None else \
+                    np.load(os.path.join(root, "events", f"{event:06d}.npz"))  # fmt: skip
                 pose = torch.as_tensor(np.concatenate([data["root_pos_w"], data["root_quat_w"]], -1), device=env.device)
                 joint_pos = torch.as_tensor(data["joint_pos"], device=env.device)
                 rock_pose = None
@@ -133,11 +164,10 @@ def main() -> None:
                     frames.append(viz.render_rgb_array())
                     if args_cli.real_time:
                         time.sleep(meta["step_dt"])
-                path = os.path.join(root, "videos", f"{event:06d}.mp4")
+                name = event.split(":")[0] if isinstance(event, str) else f"{event:06d}"
+                path = os.path.join(out_dir, f"{name}.mp4")
                 ImageSequenceClip(frames, fps=round(1.0 / meta["step_dt"])).write_videofile(path, logger=None)
-                print(
-                    f"[fault] {path}: contact {data['contact_bodies']}, terminations {data['terminations']}", flush=True
-                )
+                print(f"[fault] {path}: {len(frames)} frames", flush=True)
         finally:
             close_env(env)
 

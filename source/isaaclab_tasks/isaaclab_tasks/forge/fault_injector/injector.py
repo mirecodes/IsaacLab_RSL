@@ -12,7 +12,8 @@ random onset step on.
   and sets ``h``; it owns the schedule and the labels.
 * :func:`motor_fault_labels` exposes the labels as an observation term, so recorders see them next to the inputs;
   :func:`motor_current` does the same for the motor-current reading.
-* :func:`add_motor_faults` wires the three into an env cfg whose robot uses a :class:`DCMotorCfg` actuator group.
+* :func:`add_motor_faults` wires the three into an env cfg whose robot uses a :class:`DCMotorCfg` group (or an LSTM
+  actuator net).
 """
 
 from __future__ import annotations
@@ -21,7 +22,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from isaaclab.actuators import DCMotor, DCMotorCfg
+from isaaclab.actuators import ActuatorNetLSTM, ActuatorNetLSTMCfg, DCMotor
 from isaaclab.managers import EventTermCfg, ManagerTermBase, ObservationGroupCfg, ObservationTermCfg
 from isaaclab.utils import configclass
 
@@ -65,29 +66,15 @@ class MotorFaultInjectorCfg:
     """Seed of the fault schedule; None uses the env seed."""
 
 
-class FaultyDCMotor(DCMotor):
-    r"""DC motor with a per-env, per-joint health :math:`h \in [0, 1]`, written by :class:`MotorFaultInjector`.
+class FaultyActuatorMixin:
+    """Per-env, per-joint health ``h`` on any :class:`DCMotor`-derived actuator (see :class:`FaultyDCMotor`): the
+    base class's clipped output is scaled by ``h`` after it is computed."""
 
-    .. math::
-
-        \tau = h \cdot \mathrm{clip}_{DC}(\tau_{PD}) - [h = 0]\, d\, \dot q
-             = \mathrm{clip}(h\, \tau_{PD},\ h\, \tau_{min}(\dot q),\ h\, \tau_{max}(\dot q)) - [h = 0]\, d\, \dot q
-
-    so both the gain and the torque limit (the DC torque-speed curve) shrink by ``h``. Scaling the output (not the
-    limit alone) leaves a tracking error whenever ``h < 1``, so every faulty sample is observable in principle; a
-    reduced limit alone would act only while the demand exceeds it.
-
-    The drive's motor-current reading, in torque units :math:`K_{t,nom}\, i`, is
-    :math:`c \cdot \mathrm{clip}_{DC}(\tau_{PD})` (:attr:`motor_current`): the current loop drives :math:`i` to the
-    command, so ``c = 1`` when the torque constant drops (``kt_loss``), ``c = h`` when the supply limits the current
-    (``power_loss``) and ``c = 0`` without power.
-    """
-
-    def __init__(self, cfg: DCMotorCfg, *args, **kwargs):
+    def __init__(self, cfg, *args, **kwargs):
         super().__init__(cfg, *args, **kwargs)
         self.health = torch.ones(self._num_envs, self.num_joints, device=self._device)
         self.current_health = torch.ones_like(self.health)
-        """Factor ``c`` of the motor-current reading (see the class doc), written by the injector."""
+        """Factor ``c`` of the motor-current reading (see :class:`FaultyDCMotor`), written by the injector."""
         self.motor_current = torch.zeros_like(self.health)
         """Motor-current reading of the last actuator step, in torque units [N*m]."""
         self.passive_damping = 0.0
@@ -106,6 +93,31 @@ class FaultyDCMotor(DCMotor):
         return control_action
 
 
+class FaultyDCMotor(FaultyActuatorMixin, DCMotor):
+    r"""DC motor with a per-env, per-joint health :math:`h \in [0, 1]`, written by :class:`MotorFaultInjector`.
+
+    .. math::
+
+        \tau = h \cdot \mathrm{clip}_{DC}(\tau_{PD}) - [h = 0]\, d\, \dot q
+             = \mathrm{clip}(h\, \tau_{PD},\ h\, \tau_{min}(\dot q),\ h\, \tau_{max}(\dot q)) - [h = 0]\, d\, \dot q
+
+    so both the gain and the torque limit (the DC torque-speed curve) shrink by ``h``. Scaling the output (not the
+    limit alone) leaves a tracking error whenever ``h < 1``, so every faulty sample is observable in principle; a
+    reduced limit alone would act only while the demand exceeds it.
+
+    The drive's motor-current reading, in torque units :math:`K_{t,nom}\, i`, is
+    :math:`c \cdot \mathrm{clip}_{DC}(\tau_{PD})` (:attr:`motor_current`): the current loop drives :math:`i` to the
+    command, so ``c = 1`` when the torque constant drops (``kt_loss``), ``c = h`` when the supply limits the current
+    (``power_loss``) and ``c = 0`` without power.
+    """
+
+
+class FaultyActuatorNetLSTM(FaultyActuatorMixin, ActuatorNetLSTM):
+    r"""LSTM actuator net (ANYmal's ANYdrive) with the health of :class:`FaultyDCMotor`: the net's torque, clipped to
+    the DC torque-speed curve, is scaled by ``h``, so the torque and its limit both shrink by ``h``. The net's input
+    (target error, joint velocity) is the faulty joint's real state, so its hidden state follows the weakened joint."""
+
+
 class MotorFaultInjector(ManagerTermBase):
     """Samples one fault per episode at reset and applies it from its onset step on (see module doc).
 
@@ -121,7 +133,7 @@ class MotorFaultInjector(ManagerTermBase):
         self.fault_cfg: MotorFaultInjectorCfg = cfg.params["cfg"]
         robot = env.scene[cfg.params.get("asset_name", "robot")]
         self.actuator: FaultyDCMotor = robot.actuators[cfg.params["actuator"]]
-        if not isinstance(self.actuator, FaultyDCMotor):
+        if not isinstance(self.actuator, FaultyActuatorMixin):
             raise TypeError(f"Actuator '{cfg.params['actuator']}' is not a FaultyDCMotor; use add_motor_faults().")
         self.actuator.passive_damping = self.fault_cfg.passive_damping
         # actuator column -> articulation joint index (labels are in articulation order)
@@ -231,7 +243,8 @@ def add_motor_faults(
     """
     env_cfg.sim.use_newton_actuators = False
     actuators = env_cfg.scene.robot.actuators
-    actuators[actuator] = actuators[actuator].replace(class_type=FaultyDCMotor)
+    faulty = FaultyActuatorNetLSTM if isinstance(actuators[actuator], ActuatorNetLSTMCfg) else FaultyDCMotor
+    actuators[actuator] = actuators[actuator].replace(class_type=faulty)
     setattr(
         env_cfg.events,
         event_name,

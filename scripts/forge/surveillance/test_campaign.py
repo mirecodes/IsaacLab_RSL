@@ -30,7 +30,8 @@ def test_summarize():
 
 def test_terrains():
     names = {"rough_field", "slip_field", "ice_field", "mixed_field"}
-    assert names <= set(terrains()) and len(terrains()) == len(set(terrains())) == 12
+    # forge/terrain's catalog (13 types since 2026-11-30) and mixed_field, no duplicates
+    assert names <= set(terrains()) and len(terrains()) == len(set(terrains())) == 14
 
 
 if __name__ == "__main__":

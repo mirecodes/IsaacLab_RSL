@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD-3-Clause
 
 """Deployment play tasks ``IsaacContrib-Surveillance-<Type>-{Robust,Energy}`` on the terrain maps: the 11 types of
-``forge/terrain`` plus :data:`EXTRA_TERRAINS`, 24 tasks, their ``...-Hard`` variants (the maps' hardest rows,
+``forge/terrain``, its 4 legacy types, and :data:`EXTRA_TERRAINS`, 32 tasks, their ``...-Hard`` variants (the maps' hardest rows,
 stronger terrain events), ``...-Faults`` / ``...-FaultsMild`` variants of both (motor faults and stuck feet
 injected; mild power losses only), and robust-only ``...-Hard-Stress<N>`` test tiers (``env_cfg.STRESS``).
 
@@ -15,13 +15,12 @@ import itertools
 
 import gymnasium as gym
 
-from isaaclab_tasks.forge.terrain import AGENTS, RUNNERS, TERRAINS
+from isaaclab_tasks.forge.terrain import AGENTS, LEGACY_TERRAINS, RUNNERS, TERRAINS
 
 EXTRA_TERRAINS = ("mixed_field",)
 """Terrain types this task adds to ``forge/terrain``'s catalog (``env_cfg.extra_templates``), listed here so that
 registration imports nothing."""
 STRESS_TIERS = {
-    "rough_field": 3,
     "pit_field": 3,
     "stub_field": 6,
     "sand_field": 9,
@@ -48,7 +47,7 @@ def _env_cfg_entry_point(terrain: str, policy: str, hard: bool, faults: str, str
     return make
 
 
-for _terrain in (*TERRAINS, *EXTRA_TERRAINS):
+for _terrain in (*TERRAINS, *LEGACY_TERRAINS, *EXTRA_TERRAINS):
     for _policy, _hard, _faults in itertools.product(("Robust", "Energy"), (False, True), ("", "Faults", "FaultsMild")):
         gym.register(
             id=task_id(_terrain, _policy, _hard, _faults),

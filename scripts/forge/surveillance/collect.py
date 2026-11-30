@@ -69,6 +69,13 @@ logger = logging.getLogger(__name__)
 RUNNERS = {"OnPolicyRunner": OnPolicyRunner, "DistillationRunner": DistillationRunner}
 EPISODE_FIELDS = ["episode", "env_id", "end_step", "end_time_s", "duration_s", "terrain_level", "terrain_type",
                   "outcome", "failure"]  # fmt: skip
+STREAM_KEYS = {
+    "root_pos_w", "root_quat_w", "root_lin_vel_w", "root_lin_vel_b", "root_ang_vel_b", "projected_gravity_b",
+    "root_acc_w", "joint_pos", "joint_vel", "joint_pos_target", "computed_torque", "applied_torque", "body_pos_w",
+    "body_lin_vel_w", "contact_force_w", "base_terrain_height", "command_base_velocity", "action",
+    "action_joint_pos_phase", "value", "episode_step", "terminated", "time_out",
+}  # fmt: skip
+"""Fields of the ``--stream_s`` chunks (plus the label groups ``obs_fault``, ``obs_foot_stuck`` and ``terrain_*``)."""
 
 
 class FaultRecorder(RecorderTerm):
@@ -160,6 +167,10 @@ class FaultRecorder(RecorderTerm):
             "contact_time": c.current_contact_time,
             # policy
             "action": env.action_manager.action,
+            # episode bookkeeping (for --stream_s): steps since the reset, and the end flags of this step
+            "episode_step": env.episode_length_buf,
+            "terminated": env.reset_terminated,
+            "time_out": env.reset_time_outs,
         }
         frame = {k: v.torch if hasattr(v, "torch") else v for k, v in frame.items() if v is not None}
         if self.scanner is not None:
@@ -200,6 +211,11 @@ class FaultRecorder(RecorderTerm):
             self._buffers[key][:, self._ptr] = value
         self._ptr = (self._ptr + 1) % self.num_frames
         self._length += 1
+        if self.cfg.stream:
+            # continuous log: every full buffer of every robot is a chunk; no event or trigger windows
+            if self._ptr == 0:
+                self._save_stream()
+            return None, None
         self._since_event += 1
         # non-foot contact over the sensor history, as in mdp.illegal_contact
         history = self.contact.data.net_normal_forces_w_history.torch[:, :, self.trigger_ids]
@@ -295,6 +311,34 @@ class FaultRecorder(RecorderTerm):
         """Log the running episodes as ``running``."""
         self._log_episodes((self._length > 0).nonzero().squeeze(-1), running=True)
 
+    def _save_stream(self) -> None:
+        """Save the full buffer of every robot (oldest frame first, since ``_ptr`` is 0) to
+        ``stream/<chunk>.npz``, fields of :data:`STREAM_KEYS` only, as (num_envs, num_frames, ...). Float fields are
+        float16, except positions and the label groups (float32)."""
+        env = self._env
+        out = {}
+        for key, value in self._buffers.items():
+            if key not in STREAM_KEYS and not key.startswith(("obs_fault", "obs_foot_stuck", "terrain_")):
+                continue
+            value = value.cpu().numpy()
+            if value.dtype == np.float32 and not (key.endswith("pos_w") or key.startswith("obs_")
+                                                  or key in ("base_terrain_height", "episode_step")):  # fmt: skip
+                value = value.astype(np.float16)
+            out[key] = value
+        terrain = env.scene.terrain
+        levels = getattr(terrain, "terrain_levels", None)
+        os.makedirs(os.path.join(self.cfg.output_dir, "stream"), exist_ok=True)
+        np.savez_compressed(
+            os.path.join(self.cfg.output_dir, "stream", f"{self.num_events:05d}.npz"),
+            **out,
+            end_step=env.common_step_counter,
+            terrain_level=levels.cpu().numpy() if levels is not None else np.full(env.num_envs, -1),
+            env_origin=terrain.env_origins.cpu().numpy(),
+        )
+        # chunks count as events (stops the run at --max_events chunks)
+        self.num_events += 1
+        self.num_terminal += int(self._buffers["terminated"].sum())
+
     def _save(self, ids: torch.Tensor, in_contact: torch.Tensor, triggers: bool = False) -> None:
         """Save the windows of ``ids``: failures into ``events/``, trigger windows into ``triggers/events/``."""
         env = self._env
@@ -359,6 +403,7 @@ class FaultRecorderCfg(RecorderTermCfg):
     max_triggers: int = 0
     trigger_quiet_s: float = 1.0
     pace_steps: int | None = None
+    stream: bool = False
 
 
 @configclass
@@ -400,7 +445,7 @@ def configure_env(env_cfg, fault_args: argparse.Namespace, output_dir: str) -> N
     env_cfg.recorders = FaultRecorderManagerCfg(
         fault=FaultRecorderCfg(
             output_dir=output_dir,
-            buffer_s=fault_args.buffer_s,
+            buffer_s=fault_args.stream_s or fault_args.buffer_s,
             trigger_bodies=f"(?!{fault_args.foot_bodies}$).*",
             threshold=fault_args.contact_threshold,
             grace_s=fault_args.grace_s,
@@ -408,6 +453,7 @@ def configure_env(env_cfg, fault_args: argparse.Namespace, output_dir: str) -> N
             max_triggers=fault_args.max_triggers,
             trigger_quiet_s=fault_args.trigger_quiet_s,
             pace_steps=fault_args.max_steps,
+            stream=fault_args.stream_s > 0,
         )
     )
 
@@ -509,6 +555,8 @@ def main() -> None:
     parser.add_argument("--output_dir", default=None, help="Default: logs/surveillance/<experiment>/<time>_<run>.")
     parser.add_argument("--extra_obs", type=int, default=0, help="Append this many zeros to the policy input, for a "
                         "policy trained with a flag or mode input (forge/velocity/a2_leg_guard).")  # fmt: skip
+    parser.add_argument("--stream_s", type=float, default=0.0, help="Instead of event windows, log every robot at "
+                        "every step, in chunks of this many seconds (stream/<chunk>.npz, STREAM_KEYS).")  # fmt: skip
     fault_args, argv = parser.parse_known_args(sys.argv[1:])
     args_cli = _parse_args(argv)
 

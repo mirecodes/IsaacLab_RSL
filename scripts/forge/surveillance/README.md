@@ -172,7 +172,8 @@ python scripts/forge/surveillance/render.py \
 | `--output_dir` | `logs/surveillance/<experiment>/<time>_<run>_<model>` | Where the collection is written. |
 | `--num_envs`, `--seed`, `--checkpoint`, … | | Same as `play.py`. `--num_envs` defaults to the task's. |
 
-`render.py` takes the collection directory, `--triggers` (render the trigger windows instead of the failures), `--events <ids>` or `--pick N` (N full-window failures nearest to N evenly spaced sim times), `--eye dx dy dz` (camera offset from the base, default `-1 -1 0.6` m), `--real_time`, and `--viz` like `play.py`. It reapplies the collection's `--sub_terrains` and seed, so it needs no other arguments.
+`render.py` takes the collection directory, `--triggers` (render the trigger windows instead of the failures), `--events <ids>` or `--pick N` (N full-window failures nearest to N evenly spaced sim times), `--segments NAME:ROBOT:START:END ...` (for a `--stream_s` collection: replay frame ranges of one robot from `stream/`
+into `stream_videos/NAME.mp4`), `--eye dx dy dz` (camera offset from the base, default `-1 -1 0.6` m), `--real_time`, and `--viz` like `play.py`. It reapplies the collection's `--sub_terrains` and seed, so it needs no other arguments.
 
 Run both scripts as queued jobs (`euler enqueue`), not `euler exec`: an `exec` step got OOM-killed on host memory where the same queued command ran fine.
 

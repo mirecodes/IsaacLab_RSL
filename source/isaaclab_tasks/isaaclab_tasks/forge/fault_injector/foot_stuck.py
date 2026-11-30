@@ -38,6 +38,32 @@ WAITING, STUCK, ESCAPED = 0, 1, 2
 """Event state of an env: not (yet) stuck, stuck, escaped."""
 
 
+def _solve(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Batched ``torch.linalg.solve``. On GPUs below compute capability 8 (e.g. RTX 2080 Ti, sm_75) this torch build
+    has no kernel for it ("no kernel image is available"), and a CPU round trip per physics step crawls in a 4-CPU
+    slot; there Gaussian elimination with partial pivoting in plain tensor ops (systems are 6 x 6 and 18 x 18)."""
+    if not (a.is_cuda and torch.cuda.get_device_capability(a.device)[0] < 8):
+        return torch.linalg.solve(a, b)
+    return _gauss_solve(a, b)
+
+
+def _gauss_solve(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
+    """Solve a x = b for batches a [..., n, n], b [..., n, k] by Gauss-Jordan elimination with partial pivoting."""
+    m = torch.cat([a, b], dim=-1).clone()
+    n = a.shape[-1]
+    rows = torch.arange(n, device=a.device)
+    for i in range(n):
+        # swap row i with the row of the largest pivot candidate at or below it
+        piv = i + m[..., i:, i].abs().argmax(dim=-1)
+        swap = torch.where(rows == i, piv.unsqueeze(-1), torch.where(rows == piv.unsqueeze(-1), i, rows))
+        m = torch.gather(m, -2, swap.unsqueeze(-1).expand_as(m))
+        m[..., i, :] = m[..., i, :] / m[..., i, i : i + 1]
+        factor = m[..., :, i : i + 1].clone()
+        factor[..., i, :] = 0.0
+        m = m - factor * m[..., i : i + 1, :]
+    return m[..., n:]
+
+
 @configclass
 class FootStuckInjectorCfg:
     """Per-episode stuck event (sampled at every reset) and its anchor and escape law."""
@@ -296,13 +322,13 @@ class FootStuckInjector(ManagerTermBase):
         # backward Euler (class doc): the spring-damper acts on the velocity it produces, with the foot's inverse
         # effective mass A = J M^-1 J^T and the other forces' acceleration seen in the last step
         jac = d.body_link_jacobian_w.torch[ids, b - int(self.robot.is_fixed_base)]
-        inv_mass = jac @ torch.linalg.solve(d.mass_matrix.torch[ids], jac.transpose(1, 2))
+        inv_mass = jac @ _solve(d.mass_matrix.torch[ids], jac.transpose(1, 2))
         dt = self._env.physics_dt
         other = (u - self.prev_vel[ids]) / dt - self.prev_anchor_accel[ids]
         coupling = damp + dt * stiff
         lhs = torch.eye(6, device=self.device) + dt * coupling @ inv_mass
         rhs = -(stiff @ x.unsqueeze(2) + coupling @ (u + dt * other).unsqueeze(2))
-        wrench = torch.linalg.solve(lhs, rhs).squeeze(2)
+        wrench = _solve(lhs, rhs).squeeze(2)
         self.prev_vel[ids] = u
         self.prev_anchor_accel[ids] = (inv_mass @ wrench.unsqueeze(2)).squeeze(2)
         force = wrench[:, :3]
