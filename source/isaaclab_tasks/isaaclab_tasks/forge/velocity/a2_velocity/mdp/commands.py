@@ -3,11 +3,13 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Velocity command for the steering environment."""
+"""Velocity commands: speed capped while turning (steering environment) or by the terrain difficulty."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
+
+import torch
 
 from isaaclab.envs.mdp import UniformVelocityCommand, UniformVelocityCommandCfg
 from isaaclab.utils import configclass
@@ -40,3 +42,72 @@ class SteeringVelocityCommandCfg(UniformVelocityCommandCfg):
 
     max_centripetal_acc: float = 0.5
     """Upper bound on ``|v_xy| |w_z|`` [m/s^2] of a sampled command."""
+
+
+class TerrainCappedVelocityCommand(UniformVelocityCommand):
+    """Uniform velocity command whose forward speed is capped by the difficulty of the robot's tile (user's design,
+    2026-11-29).
+
+    The forward speed is drawn from ``[lin_vel_x[0], min(lin_vel_x[1], cap)]`` with
+    ``cap = max_lin_vel_x_easy + level * (max_lin_vel_x_hard - max_lin_vel_x_easy)``, where ``level`` (0 easiest, 1
+    hardest) is the ``env_level`` of the particle-filter curriculum term ``curriculum_term``. The curriculum manager
+    assigns the tile before the command manager resamples at a reset, so the cap matches the new tile.
+
+    For the speed curriculum it also pools, every step, the tracking kernel ``exp(-|v_cmd,xy - v_xy|^2 / std^2)`` of
+    the robots commanded near the top of the range (``v_cmd,x >= fast_fraction * lin_vel_x[1]``) on easy tiles
+    (``env_level <= easy_level``) into :attr:`fast_sum` / :attr:`fast_steps`; the curriculum reads and clears them.
+    """
+
+    cfg: TerrainCappedVelocityCommandCfg
+
+    def __init__(self, cfg: TerrainCappedVelocityCommandCfg, env):
+        super().__init__(cfg, env)
+        self.fast_sum = torch.zeros((), device=self.device)
+        self.fast_steps = torch.zeros((), device=self.device)
+
+    def _level(self) -> torch.Tensor:
+        manager = self._env.curriculum_manager
+        return manager._term_cfgs[manager.active_terms.index(self.cfg.curriculum_term)].func.env_level
+
+    def _update_metrics(self):
+        super()._update_metrics()
+        fast = (self.vel_command_b[:, 0] >= self.cfg.fast_fraction * self.cfg.ranges.lin_vel_x[1]) & (
+            self._level() <= self.cfg.easy_level
+        )
+        error = (self.vel_command_b[:, :2] - self.robot.data.root_lin_vel_b.torch[:, :2]).square().sum(1)
+        self.fast_sum += (torch.exp(-error / self.cfg.tracking_std**2) * fast).sum()
+        self.fast_steps += fast.sum()
+
+    def _resample_command(self, env_ids: Sequence[int]):
+        super()._resample_command(env_ids)
+        ids = torch.arange(self.num_envs, device=self.device)[env_ids]
+        level = self._level()[ids]
+        cap = self.cfg.max_lin_vel_x_easy + level * (self.cfg.max_lin_vel_x_hard - self.cfg.max_lin_vel_x_easy)
+        low, high = self.cfg.ranges.lin_vel_x
+        high = torch.minimum(cap, torch.full_like(cap, high))
+        self.vel_command_b[ids, 0] = low + torch.rand_like(cap) * (high - low)
+
+
+@configclass
+class TerrainCappedVelocityCommandCfg(UniformVelocityCommandCfg):
+    """Configuration for :class:`TerrainCappedVelocityCommand`."""
+
+    class_type: type = TerrainCappedVelocityCommand
+
+    curriculum_term: str = "terrain_particle_filter"
+    """Name of the particle-filter curriculum term that holds each env's tile difficulty."""
+
+    max_lin_vel_x_easy: float = 2.5
+    """Forward-speed cap [m/s] on the easiest tiles."""
+
+    max_lin_vel_x_hard: float = 1.5
+    """Forward-speed cap [m/s] on the hardest tiles."""
+
+    fast_fraction: float = 0.8
+    """Commands at or above this share of ``lin_vel_x[1]`` count as fast for the speed curriculum."""
+
+    easy_level: float = 0.3
+    """Tiles up to this difficulty count as easy for the speed curriculum (the terrain is not the limit there)."""
+
+    tracking_std: float = 0.5
+    """Width [m/s] of the tracking kernel, the stock ``track_lin_vel_xy_exp`` std."""

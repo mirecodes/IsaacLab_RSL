@@ -6,8 +6,9 @@
 """MDP terms for the ANYmal D robust teacher (Miki et al. 2022)."""
 
 from .actions import CPGJointPositionAction, CPGJointPositionActionCfg
-from .curriculums import exponential_curriculum_factor
-from .events import follow_camera, randomize_foot_friction
+from .commands import TerrainCappedVelocityCommand, TerrainCappedVelocityCommandCfg
+from .curriculums import exponential_curriculum_factor, lin_vel_x_curriculum
+from .events import follow_camera, joint_range_logger, random_push_pulses, randomize_foot_friction
 from .observations import (
     air_time,
     contact_forces,
@@ -15,6 +16,7 @@ from .observations import (
     contact_states,
     cpg_phase,
     external_wrench_b,
+    foot_disk_height_scan,
     foot_friction,
     foot_height_scan,
     joint_pos_error,

@@ -127,6 +127,15 @@ class AnymalDRobustStockPPORunnerCfg(AnymalDRoughPPORunnerCfg):
 
 
 @configclass
+class AnymalDRobustStockPrivilegedPPORunnerCfg(AnymalDRobustStockPPORunnerCfg):
+    """The stock runner with the privileged group fed to the actor and the critic (2026-11-27)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.obs_groups = {"actor": ["policy", "privileged"], "critic": ["policy", "privileged"]}
+
+
+@configclass
 class AnymalDRobustStockSmoothPPORunnerCfg(AnymalDRobustStockPPORunnerCfg):
     """The stock runner for fine-tuning a stock policy with the smoothness penalty (``--checkpoint``)."""
 

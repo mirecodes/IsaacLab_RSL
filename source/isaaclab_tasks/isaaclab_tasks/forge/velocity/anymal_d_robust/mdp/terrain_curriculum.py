@@ -137,6 +137,10 @@ class terrain_particle_filter(ManagerTermBase):
         n = env.num_envs
         self.env_type = torch.zeros(n, dtype=torch.long, device=env.device)
         self.env_particle = torch.zeros(n, dtype=torch.long, device=env.device)
+        # difficulty of each env's tile, 0 (easiest) to 1 (hardest): mean lattice position of its particle
+        self.env_level = torch.zeros(n, device=env.device)
+        # the difficulty of the episode that just ended, for terms that run after this one in the same reset
+        self.last_env_level = torch.zeros(n, device=env.device)
         self.good_steps = torch.zeros(n, device=env.device)
         self.counted_steps = torch.zeros(n, device=env.device)
         num_cells = len(self.type_names) * self.filter.num_particles
@@ -210,9 +214,15 @@ class terrain_particle_filter(ManagerTermBase):
         types = torch.randint(len(self.type_names), (len(env_ids),), device=env.device)
         particles = torch.randint(self.filter.num_particles, (len(env_ids),), device=env.device)
         tiles = torch.zeros_like(types)
+        levels = torch.zeros(len(env_ids), device=env.device)
         for t in range(len(self.type_names)):
             mask = types == t
             tiles[mask] = self.type_offset[t] + (0 if warmup else self.filter.flat_index(t, particles[mask]))
+            if not warmup:
+                denom = (self.filter.shapes[t] - 1).clamp(min=1)
+                levels[mask] = (self.filter.particles[t][particles[mask]] / denom).mean(-1)
+        self.last_env_level[env_ids] = self.env_level[env_ids]
+        self.env_level[env_ids] = levels
         self.env_type[env_ids] = types
         self.env_particle[env_ids] = particles
         points = torch.randint(self.spawn.shape[1], (len(env_ids),), device=env.device)

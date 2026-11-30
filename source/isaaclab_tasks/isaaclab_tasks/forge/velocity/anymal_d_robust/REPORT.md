@@ -383,3 +383,7 @@ already has the first one (`action_rate_l2`, −0.01 on actions, i.e. −0.04 on
   (the S7 reward relies on the CPG for the gait, so without a CPG it lacks a stepping incentive).
 - 2026-11-22: `...-StockSmooth` (section 6) with `action_second_difference_l2`; `terrain_eval.py` measures jitter.
   Reason: the user saw the trained stock policy's legs tremble and asked for a regularization from the paper.
+- 2026-11-26: `...-StockFootScan` with `foot_disk_height_scan`. The policy's (and critic's) height scan is cut to the
+  base-grid points within 0.15 m of each foot's nearest grid point: 3 × 3 per foot, 36 values instead of 187. No
+  rays are cast at the feet. Reason: the user chose Lee et al. 2020 as the base for distillation into a blind
+  student, with Lee's terrain input of points within a radius of each foot.

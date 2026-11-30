@@ -10,11 +10,12 @@ Penalties return non-negative magnitudes; the sign lives in the reward weight, a
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import torch
 
-from isaaclab.managers import SceneEntityCfg
+from isaaclab.managers import ManagerTermBase, RewardTermCfg, SceneEntityCfg
 
 if TYPE_CHECKING:
     from isaaclab.assets import Articulation
@@ -109,6 +110,75 @@ def joint_upper_threshold_l2(
     return torch.square(excess).sum(dim=-1)
 
 
+class action_second_difference_l2(ManagerTermBase):
+    """Second-order part of r_s for any action: ``sum (a_t - 2 a_{t-1} + a_{t-2})^2``.
+
+    Copied from ``forge/velocity/anymal_d_robust/mdp/rewards.py``. High-frequency jitter, where the action flips sign
+    every step, scores four times its first difference. Before the first actions of an episode the history is zero,
+    as in the action manager's ``prev_action``.
+    """
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self._prev_prev = torch.zeros_like(env.action_manager.action)
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> None:
+        self._prev_prev[slice(None) if env_ids is None else env_ids] = 0.0
+
+    def __call__(self, env: ManagerBasedRLEnv) -> torch.Tensor:
+        manager = env.action_manager
+        second = manager.action - 2.0 * manager.prev_action + self._prev_prev
+        # in place: a new tensor made under torch.inference_mode() could not be reset outside it
+        self._prev_prev.copy_(manager.prev_action)
+        return torch.square(second).sum(dim=1)
+
+
+class leg_load_balance(ManagerTermBase):
+    """Imbalance of the legs' share of the vertical foot load, averaged over about ``time_constant`` seconds.
+
+    Each step the share of foot ``l`` is ``s_l = F_z,l / sum_k F_z,k`` (kept while no foot touches); ``bar s_l`` is its
+    exponential moving average, reset to 1/4. Feet ordered (FL, FR, RL, RR) by ``sensor_cfg``.
+
+    * ``mode="lateral"``: ``(bar s_FL - bar s_FR)^2 + (bar s_RL - bar s_RR)^2``, left against right.
+    * ``mode="overall"``: ``sum_l (bar s_l - 1/4)^2``, every leg against an even split (front and back may differ
+      when this term is weighted far below the lateral one).
+    """
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self._alpha = env.step_dt / cfg.params["time_constant"]
+        self._share = torch.full((env.num_envs, 4), 0.25, device=env.device)
+        self._last = self._share.clone()
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> None:
+        ids = slice(None) if env_ids is None else env_ids
+        self._share[ids] = 0.25
+        self._last[ids] = 0.25
+
+    def __call__(
+        self, env: ManagerBasedRLEnv, sensor_cfg: SceneEntityCfg, mode: str, time_constant: float
+    ) -> torch.Tensor:
+        sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+        fz = sensor.data.net_forces_w.torch[:, sensor_cfg.body_ids, 2].clamp(min=0.0)
+        total = fz.sum(dim=1, keepdim=True)
+        # in place: tensors made under torch.inference_mode() could not be reset outside it
+        self._last.copy_(torch.where(total > 1.0, fz / total.clamp(min=1e-6), self._last))
+        self._share.add_(self._alpha * (self._last - self._share))
+        s = self._share
+        if mode == "lateral":
+            return torch.square(s[:, 0] - s[:, 1]) + torch.square(s[:, 2] - s[:, 3])
+        return torch.square(s - 0.25).sum(dim=1)
+
+
+def cpg_phase_advance(env: ManagerBasedRLEnv, action_name: str = "joint_pos") -> torch.Tensor:
+    """Mean over legs of the positive part of the clipped phase action, ``mean_l max(0, dphi_l / s)`` in [0, 1].
+
+    0 at or below the base frequency, 1 when every leg runs at the upper frequency bound.
+    """
+    term: CPGJointPositionAction = env.action_manager.get_term(action_name)
+    return (term.delta_phase / term.cfg.phase_offset_scale).clamp(min=0.0).mean(dim=-1)
+
+
 def joint_target_smoothness(env: ManagerBasedRLEnv, action_name: str = "joint_pos") -> torch.Tensor:
     """r_s magnitude: squared first and second differences of the joint position targets [rad^2]."""
     term: CPGJointPositionAction = env.action_manager.get_term(action_name)
@@ -155,6 +225,25 @@ def ang_vel_z_l2(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntity
     """``w_yaw^2`` [rad^2/s^2]: squared yaw rate in the base frame."""
     asset: Articulation = env.scene[asset_cfg.name]
     return torch.square(asset.data.root_ang_vel_b.torch[:, 2])
+
+
+def joint_deviation_l1_slow(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    speed_scale: float = 1.0,
+    deadband: float = 0.0,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """``sum max(|q - q_0| - deadband, 0) * clip(1 - |v_cmd_xy| / speed_scale, 0, 1)`` [rad]: the joint-pose pull,
+    full at a zero command and fading linearly to nothing at ``speed_scale`` [m/s] and above (user's design,
+    2026-11-27). Within ``deadband`` [rad] of the default a joint is free (2026-11-29: room for balancing steps)."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    deviation = (
+        asset.data.joint_pos.torch[:, asset_cfg.joint_ids] - asset.data.default_joint_pos.torch[:, asset_cfg.joint_ids]
+    )
+    speed = torch.linalg.norm(env.command_manager.get_command(command_name)[:, :2], dim=1)
+    excess = (torch.abs(deviation) - deadband).clamp(min=0.0)
+    return excess.sum(dim=1) * (1.0 - speed / speed_scale).clamp(0.0, 1.0)
 
 
 def mechanical_power(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:

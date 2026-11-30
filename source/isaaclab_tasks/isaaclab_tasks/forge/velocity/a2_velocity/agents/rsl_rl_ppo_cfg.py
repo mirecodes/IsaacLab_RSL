@@ -7,6 +7,8 @@ from isaaclab.utils import configclass
 
 from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
 
+from isaaclab_tasks.core.velocity.config.anymal_d.agents.rsl_rl_ppo_cfg import AnymalDRoughPPORunnerCfg
+
 
 @configclass
 class A2StudyBasePPORunnerCfg(RslRlOnPolicyRunnerCfg):
@@ -47,6 +49,27 @@ class A2StudyBasePPORunnerCfg(RslRlOnPolicyRunnerCfg):
 
 
 @configclass
+class A2StudyBaseLatticePPORunnerCfg(A2StudyBasePPORunnerCfg):
+    def __post_init__(self):
+        super().__post_init__()
+
+        self.experiment_name = "a2_study_base_lattice"
+        # the ANYmal D stock lattice task's budget
+        self.max_iterations = 10000
+        # log-std, as in the ANYmal D task, clamped to [0.05, 1.5]: PPO's clip bounds each update, not the std, and
+        # with the actions clipped (below) the entropy bonus grew a2_base_lattice_s2's mean std from 0.97 (iteration
+        # 6000) to 28.8 (9999)
+        self.actor.distribution_cfg = RslRlMLPModelCfg.GaussianDistributionCfg(
+            init_std=1.0, std_type="log", std_range=(0.05, 1.5)
+        )
+        # a2_base_lattice_s0 / s1 diverged to NaN at iterations 2092 / 1803: from iteration ~1100 (after the terrain
+        # warm start) a few robots sent ever larger actions (action_rate_l2 down to -2.9e5 per episode; the last
+        # action is observed, so it feeds back), the value loss reached 2e14. Clipping bounds the action the env sees:
+        # 5 x the 0.25 action scale = +-1.25 rad joint offset
+        self.clip_actions = 5.0
+
+
+@configclass
 class A2SteeringPPORunnerCfg(A2StudyBasePPORunnerCfg):
     def __post_init__(self):
         super().__post_init__()
@@ -65,6 +88,18 @@ class A2RobustTeacherPPORunnerCfg(A2StudyBasePPORunnerCfg):
 
 
 @configclass
+class A2RobustTeacherLatticePPORunnerCfg(A2RobustTeacherPPORunnerCfg):
+    def __post_init__(self):
+        super().__post_init__()
+
+        self.experiment_name = "a2_study_robust_teacher_lattice"
+        # Lee et al. 2020 Table S7: teacher trained for 10000 iterations (8e8 samples, "until convergence" in
+        # Algorithm S1); Miki et al. 2022 states no count. 10000 x 4096 envs x 24 steps = 9.8e8 samples, the ANYmal D
+        # teacher's budget (4000 x 250k)
+        self.max_iterations = 10000
+
+
+@configclass
 class A2EnergyTeacherPPORunnerCfg(A2StudyBasePPORunnerCfg):
     def __post_init__(self):
         super().__post_init__()
@@ -80,3 +115,32 @@ class A2EnergyTeacherRoughPPORunnerCfg(A2EnergyTeacherPPORunnerCfg):
         super().__post_init__()
 
         self.experiment_name = "a2_study_energy_teacher_rough"
+
+
+@configclass
+class A2RobustStockPPORunnerCfg(AnymalDRoughPPORunnerCfg):
+    """Isaac Lab's stock ANYmal D rough runner (as ``AnymalDRobustStockPPORunnerCfg``), plus the a2_base_lattice crash
+    guards."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.experiment_name = "a2_study_robust_stock"
+        self.wandb_project = "a2_study"
+        # the ANYmal D stock lattice task's length: 1000 warm-start iterations, then the particle filter
+        self.max_iterations = 10000
+        self.save_interval = 100
+        # a2_base_lattice_s0 / s1 diverged to NaN (std negative, then NaN; a few robots fed back ever larger actions):
+        # log-std clamped to [0.05, 1.5] and actions clipped at 5 x the 0.25 scale = +-1.25 rad
+        self.actor.distribution_cfg = RslRlMLPModelCfg.GaussianDistributionCfg(
+            init_std=1.0, std_type="log", std_range=(0.05, 1.5)
+        )
+        self.clip_actions = 5.0
+
+
+@configclass
+class A2RobustStockPrivilegedPPORunnerCfg(A2RobustStockPPORunnerCfg):
+    """:class:`A2RobustStockPPORunnerCfg` with the privileged group fed to the actor and the critic (2026-11-27)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.obs_groups = {"actor": ["policy", "privileged"], "critic": ["policy", "privileged"]}

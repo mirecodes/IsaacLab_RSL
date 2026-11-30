@@ -18,18 +18,40 @@ user on 2026-11-22.
   Sec. S7 reward and the exponential curriculum factor.
 """
 
+import dataclasses
+
+from isaaclab.envs.mdp import UniformVelocityCommandCfg
 from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.managers import EventTermCfg as EventTerm
+from isaaclab.managers import ObservationGroupCfg as ObsGroup
 from isaaclab.managers import ObservationTermCfg as ObsTerm
 from isaaclab.managers import RewardTermCfg as RewTerm
+from isaaclab.managers import SceneEntityCfg
+from isaaclab.sensors import RayCasterCfg
 from isaaclab.utils import configclass
+from isaaclab.utils.noise import UniformNoiseCfg as Unoise
 from isaaclab.visualizers import VisualizerCfg
 
 from isaaclab_tasks.core.velocity.config.anymal_d.rough_env_cfg import AnymalDRoughEnvCfg
-from isaaclab_tasks.core.velocity.velocity_env_cfg import CurriculumCfg, EventsCfg, RewardsCfg
+from isaaclab_tasks.core.velocity.velocity_env_cfg import (
+    CurriculumCfg,
+    EventsCfg,
+    MySceneCfg,
+    ObservationsCfg,
+    RewardsCfg,
+)
 
 from . import mdp as task_mdp
-from .env_cfg import FOOT_SCANNERS, TeacherRewardsCfg, TeacherSceneCfg, cpg_action, teacher_terrain_generator
+from .env_cfg import (
+    FEET,
+    FEET_CFG,
+    FOOT_SCANNERS,
+    LEGS_CFG,
+    TeacherRewardsCfg,
+    TeacherSceneCfg,
+    cpg_action,
+    teacher_terrain_generator,
+)
 
 
 def particle_filter(warmup_iterations: int) -> CurrTerm:
@@ -101,6 +123,125 @@ class AnymalDRobustStockEnvCfg(AnymalDRoughEnvCfg):
         self.scene.terrain.terrain_generator = teacher_terrain_generator()
 
 
+FOOT_SCAN_RADIUS = 0.15
+"""Lee et al. 2020: 9 height samples per foot on a 10 cm circle. On the stock 0.1 m grid the disk of radius 0.15 m
+around the foot's grid point is the 3 x 3 block, 9 points that cover that circle."""
+
+
+@configclass
+class AnymalDRobustStockFootScanEnvCfg(AnymalDRobustStockEnvCfg):
+    """The stock variant with the height scan cut to the grid points around each foot (2026-11-26).
+
+    Asked by the user on 2026-11-26: terrain input as in Lee et al. 2020, points within a radius of each foot, taken
+    from the existing base height scan instead of rays cast at the feet. 4 x 9 = 36 values instead of 187; the
+    actor and the critic share the group, so both see only these.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.observations.policy.height_scan = ObsTerm(
+            func=task_mdp.foot_disk_height_scan,
+            params={
+                "sensor_cfg": SceneEntityCfg("height_scanner"),
+                "asset_cfg": SceneEntityCfg("robot", body_names=".*FOOT"),
+                "radius": FOOT_SCAN_RADIUS,
+            },
+            # the stock height_scan noise and clip
+            noise=Unoise(n_min=-0.1, n_max=0.1),
+            clip=(-1.0, 1.0),
+        )
+
+
+@configclass
+class PrivilegedObservationsCfg(ObservationsCfg):
+    """Stock observations plus a ``privileged`` group: Lee et al. 2020's privileged information as chosen by the user
+    on 2026-11-27 (foot contact, contact forces, contact normals, friction, thigh/shank contact, external wrench; no
+    air time or gait phase). Kept apart from ``policy`` so that a student can later drop it; noiseless (46 values)."""
+
+    @configclass
+    class PrivilegedCfg(ObsGroup):
+        # 4 x {0, 1}, threshold 1 N
+        foot_contact = ObsTerm(func=task_mdp.contact_states, params={"sensor_cfg": FEET_CFG})
+        # 4 x 3 [N] world frame; x 0.01 as the Miki teacher (a foot carries ~120 N standing)
+        # clipped to +-1500 N first: rare contact blow-ups gave forces large enough to blow up the ANYmal D run
+        # (anymal_d_robust_stock_footscan_privileged_s0 collapsed at iteration ~7000)
+        foot_contact_forces = ObsTerm(
+            func=task_mdp.contact_forces, params={"sensor_cfg": FEET_CFG}, clip=(-1500.0, 1500.0), scale=0.01
+        )
+        # 4 x 3 unit direction of the normal contact force (zero without contact)
+        foot_contact_normals = ObsTerm(func=task_mdp.contact_normals, params={"sensor_cfg": FEET_CFG})
+        # 4 friction coefficients sampled by the foot_friction event
+        foot_friction = ObsTerm(func=task_mdp.foot_friction, params={"event_name": "foot_friction"})
+        # 8 x {0, 1}: 4 thighs, 4 shanks
+        leg_contact = ObsTerm(func=task_mdp.contact_states, params={"sensor_cfg": LEGS_CFG})
+        # force [N] and torque [N*m] on the base, base frame; x 0.05 as the Miki teacher
+        external_wrench = ObsTerm(
+            func=task_mdp.external_wrench_b,
+            params={"asset_cfg": SceneEntityCfg("robot", body_names="base")},
+            scale=0.05,
+        )
+
+        def __post_init__(self):
+            self.enable_corruption = False
+            self.concatenate_terms = True
+
+    privileged: PrivilegedCfg = PrivilegedCfg()
+
+
+@configclass
+class StockPrivilegedEventsCfg(StockEventsCfg):
+    """Stock events plus per-foot friction, so that the friction observation varies."""
+
+    foot_friction = EventTerm(
+        func=task_mdp.randomize_foot_friction,
+        mode="reset",
+        params={
+            "asset_cfg": SceneEntityCfg("robot", body_names=FEET, preserve_order=True),
+            # Lee et al. 2020 Table S2: mu ~ N(0.7, 0.2), clipped at 0.1 (as the Miki teacher)
+            "friction_mean": 0.7,
+            "friction_std": 0.2,
+            "friction_min": 0.1,
+            # occasional slippery feet (as the Miki teacher; not stated in the paper)
+            "low_friction_range": (0.05, 0.2),
+            "low_friction_prob": 0.1,
+        },
+    )
+
+
+EXTERNAL_FORCE = 50.0
+"""[N] Half the Miki teacher's 100 N (~0.2 x ANYmal D's weight): that teacher reached it through a curriculum factor,
+this run has none."""
+
+
+@configclass
+class AnymalDRobustStockFootScanPrivilegedEnvCfg(AnymalDRobustStockFootScanEnvCfg):
+    """:class:`AnymalDRobustStockFootScanEnvCfg` plus the Lee et al. 2020 privileged group (2026-11-27).
+
+    The actor and the critic both see ``policy`` and ``privileged``
+    (:class:`~.agents.rsl_rl_ppo_cfg.AnymalDRobustStockPrivilegedPPORunnerCfg`). Friction and the external wrench
+    are randomized so that their observations carry information.
+    """
+
+    observations: PrivilegedObservationsCfg = PrivilegedObservationsCfg()
+    events: StockPrivilegedEventsCfg = StockPrivilegedEventsCfg()
+
+    def __post_init__(self):
+        super().__post_init__()
+        # foot friction has its own event; MuJoCo-Warp uses max(mu_foot, mu_ground), so a low ground value lets
+        # foot_friction set the contact friction (as the Miki teacher)
+        self.events.physics_material = None
+        self.scene.terrain.physics_material.static_friction = 0.05
+        self.scene.terrain.physics_material.dynamic_friction = 0.05
+        self.sim.physics_material = self.scene.terrain.physics_material
+        # external wrench on the base, resampled every 2-6 s (stock: zero at reset); torque = force x 0.15 m as the
+        # Miki teacher
+        wrench = self.events.base_external_force_torque
+        wrench.mode = "interval"
+        wrench.interval_range_s = (2.0, 6.0)
+        wrench.params["force_range"] = (-EXTERNAL_FORCE, EXTERNAL_FORCE)
+        wrench.params["torque_range"] = (-0.15 * EXTERNAL_FORCE, 0.15 * EXTERNAL_FORCE)
+
+
 @configclass
 class StockSmoothRewardsCfg(RewardsCfg):
     """Stock rewards plus the second-order half of the Sec. S7 smoothness term r_s (against leg jitter)."""
@@ -123,6 +264,143 @@ class AnymalDRobustStockSmoothEnvCfg(AnymalDRobustStockEnvCfg):
 
     rewards: StockSmoothRewardsCfg = StockSmoothRewardsCfg()
     curriculum: StockSmoothCurriculumCfg = StockSmoothCurriculumCfg()
+
+
+PUSH_DURATION_S = (0.2, 1.0)
+"""[s] Duration of one push (the user, 2026-11-28: short pushes at random times)."""
+
+PUSH_GAP_S = (1.0, 4.0)
+"""[s] Time without a push between two pushes, and from the episode start to the first."""
+
+FOOT_RAY_RADIUS = 0.1
+"""[m] Lee et al. 2020: 9 scan points around each foot on a 10 cm circle."""
+
+
+def foot_ray_scanner(foot: str) -> RayCasterCfg:
+    """Lee et al. 2020's foot scan cast at the foot: one ray under the foot and 8 on a circle of
+    :data:`FOOT_RAY_RADIUS`, yaw-aligned, starting 0.5 m above the foot."""
+    return RayCasterCfg(
+        prim_path=f"{{ENV_REGEX_NS}}/Robot/{foot}",
+        offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 0.5)),
+        ray_alignment="yaw",
+        pattern_cfg=task_mdp.ConcentricCirclesPatternCfg(radii=(0.0, FOOT_RAY_RADIUS), num_points=(1, 8)),
+        max_distance=2.0,
+        mesh_prim_paths=["/World/ground"],
+        global_world_only=True,
+    )
+
+
+@configclass
+class FootRaySceneCfg(MySceneCfg):
+    """Stock velocity scene plus a 9-ray scanner at each foot (names as :data:`~.env_cfg.FOOT_SCANNERS`)."""
+
+    foot_scanner_LF = foot_ray_scanner("LF_FOOT")
+    foot_scanner_RF = foot_ray_scanner("RF_FOOT")
+    foot_scanner_LH = foot_ray_scanner("LH_FOOT")
+    foot_scanner_RH = foot_ray_scanner("RH_FOOT")
+
+
+@configclass
+class AnymalDRobustStockFootRayPrivilegedEnvCfg(AnymalDRobustStockFootScanPrivilegedEnvCfg):
+    """:class:`AnymalDRobustStockFootScanPrivilegedEnvCfg` with rays cast at the feet, the smoothness penalty and a
+    narrower friction range (2026-11-28).
+
+    Asked by the user on 2026-11-28:
+
+    * The grid-cut foot scan takes the base-scan points nearest the foot, up to ~7 cm off, so the terrain right under
+      the foot may be missed: 9 rays per foot instead (under the foot + 8 on Lee's circle), 36 values as before.
+    * The legs look stiff next to ``anymal_d_smooth_s0``, whose only reward difference is
+      ``action_second_difference_l2`` (-0.01): added.
+    * No sudden low friction: per-foot friction from N(0.8, 0.1) clipped to [0.6, 1.0], slippery feet off.
+    * Pushes: short (:data:`PUSH_DURATION_S`) at random times (:data:`PUSH_GAP_S`), random direction, force up to
+      50 N (Lee's test push) and torque up to 7.5 N*m, instead of a wrench that never stops.
+    * The joint range of motion is logged per episode (wandb ``Gait/range_*``).
+    """
+
+    scene: FootRaySceneCfg = FootRaySceneCfg(num_envs=4096, env_spacing=2.5)
+    rewards: StockSmoothRewardsCfg = StockSmoothRewardsCfg()
+
+    def __post_init__(self):
+        super().__post_init__()
+        # height_scan keeps its slot in the policy group; foot-relative heights (negative: terrain below the foot)
+        self.observations.policy.height_scan = ObsTerm(
+            func=task_mdp.foot_height_scan,
+            params={"sensor_names": FOOT_SCANNERS},
+            # the stock height_scan noise and clip
+            noise=Unoise(n_min=-0.1, n_max=0.1),
+            clip=(-1.0, 1.0),
+        )
+        friction = self.events.foot_friction.params
+        friction["friction_mean"] = 0.8
+        friction["friction_std"] = 0.1
+        friction["friction_min"] = 0.6
+        friction["friction_max"] = 1.0
+        friction["low_friction_prob"] = 0.0
+        # short pushes in random directions instead of the permanent wrench, same maximum force and torque
+        wrench = self.events.base_external_force_torque.params
+        self.events.base_external_force_torque = EventTerm(
+            func=task_mdp.random_push_pulses,
+            mode="interval",
+            interval_range_s=(0.0, 0.0),
+            params={
+                "force_max": wrench["force_range"][1],
+                "torque_max": wrench["torque_range"][1],
+                "duration_range_s": PUSH_DURATION_S,
+                "gap_range_s": PUSH_GAP_S,
+                "asset_cfg": SceneEntityCfg("robot", body_names="base"),
+            },
+        )
+        # wandb Gait/range_{haa,hfe,kfe}: range of motion per episode [rad]
+        self.events.joint_range = EventTerm(
+            func=task_mdp.joint_range_logger,
+            mode="interval",
+            interval_range_s=(0.0, 0.0),
+            params={"joint_groups": {"haa": ".*_HAA", "hfe": ".*_HFE", "kfe": ".*_KFE"}},
+        )
+
+
+MAX_LIN_VEL_X = 2.5
+"""[m/s] Upper end of the forward-speed command range at the end of its curriculum, the cap on the easiest tiles
+(the user, 2026-11-29, as for A2)."""
+
+MAX_LIN_VEL_X_HARD = 1.5
+"""[m/s] Forward-speed cap on the hardest tiles (the user, 2026-11-29)."""
+
+
+def terrain_capped_command(cmd: UniformVelocityCommandCfg) -> task_mdp.TerrainCappedVelocityCommandCfg:
+    """``cmd`` as a :class:`~.mdp.TerrainCappedVelocityCommandCfg` capped from :data:`MAX_LIN_VEL_X` (easiest tiles)
+    to :data:`MAX_LIN_VEL_X_HARD` (hardest)."""
+    kept = {f.name: getattr(cmd, f.name) for f in dataclasses.fields(cmd) if f.name != "class_type"}
+    return task_mdp.TerrainCappedVelocityCommandCfg(
+        **kept, max_lin_vel_x_easy=MAX_LIN_VEL_X, max_lin_vel_x_hard=MAX_LIN_VEL_X_HARD
+    )
+
+
+@configclass
+class AnymalDRobustStockFootRayFastPrivilegedEnvCfg(AnymalDRobustStockFootRayPrivilegedEnvCfg):
+    """:class:`AnymalDRobustStockFootRayPrivilegedEnvCfg` with A2's forward-speed range (2026-11-29).
+
+    Asked by the user on 2026-11-29, as for A2 (``a2_velocity``'s ``A2RobustStockFootRayFastPrivilegedEnvCfg``):
+    forward speed from -1 m/s up to :data:`MAX_LIN_VEL_X`, grown from the stock 1 m/s in 0.5 m/s steps while the
+    tracking of the commands near the top (>= 0.8 x the upper end, easy tiles) stays above 0.7 (gate fixed
+    2026-11-30); on each robot's tile the upper end is further capped from
+    2.5 m/s (easiest) to :data:`MAX_LIN_VEL_X_HARD` (hardest), linearly in the tile's difficulty. Lateral speed
+    stays +-1 m/s. A2's pose term and 5 % standing are not applied (ANYmal D has no joint-pose pull).
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.commands.base_velocity = terrain_capped_command(self.commands.base_velocity)
+        self.commands.base_velocity.ranges.lin_vel_x = (-1.0, 1.0)
+        self.curriculum.lin_vel_x = CurrTerm(
+            func=task_mdp.lin_vel_x_curriculum,
+            params={
+                "command_name": "base_velocity",
+                "max_lin_vel_x": MAX_LIN_VEL_X,
+                "step": 0.5,
+                "threshold": 0.7,
+            },
+        )
 
 
 TRACKING = 0.75

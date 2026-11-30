@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Termination terms for the Fu et al. 2021 energy environment."""
+"""Termination terms for the Fu et al. 2021 energy environment and the lattice-terrain tasks."""
 
 from __future__ import annotations
 
@@ -18,6 +18,24 @@ if TYPE_CHECKING:
     from isaaclab.assets import Articulation
     from isaaclab.envs import ManagerBasedRLEnv
     from isaaclab.sensors import RayCaster
+
+
+def physics_blowup(
+    env: ManagerBasedRLEnv,
+    max_lin_vel: float,
+    max_ang_vel: float,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """Terminate when the base moves faster than any gait or fall could make it, or its state is not finite.
+
+    Catches simulation blow-ups (a robot launched by a penetrating contact) before their penalties grow over the
+    rest of the episode.
+    """
+    asset: Articulation = env.scene[asset_cfg.name]
+    lin = asset.data.root_lin_vel_w.torch
+    ang = asset.data.root_ang_vel_w.torch
+    finite = torch.isfinite(asset.data.root_pos_w.torch).all(dim=1) & torch.isfinite(lin).all(dim=1)
+    return ~finite | (lin.norm(dim=1) > max_lin_vel) | (ang.norm(dim=1) > max_ang_vel)
 
 
 def base_height_below_terrain(

@@ -26,6 +26,17 @@ of each type with a success rate of at least 0.5 (else its easiest), following o
     euler enqueue terrain_eval -- python scripts/forge/anymal_d_robust/terrain_eval.py \\
         --task IsaacContrib-Velocity-AnymalDRobust-Stock \\
         --checkpoint logs/rsl_rl/anymal_d_robust_stock/<run dir>/model_<N>.pt --out logs/anymal_d_robust/eval --video
+
+Per-difficulty mode (``--levels L``): each type's tiles are split into L equal bands of its main parameter (height
+of steps, boxes and stairs; amplitude of the rough types), the other parameters spread within each band, and one
+rollout per type puts ``--robots`` robots in every band, spread over its tiles. Writes ``<out>/levels.csv`` and
+``<out>/levels.txt`` (success and fall rate per type and band, each band's tiles and parameter ranges). With
+``--video`` and ``--robots 1``, it records ``<out>/<type>_L<band>.mp4``, one robot alone on each band's middle tile.
+With ``--failures``, it records every robot's pose and joint positions during the rollout and replays, per type, one
+fall (after ``SETTLE_S``, further than ``EDGE_M`` from the tile edge) from the lowest band with one, and one stuck
+robot likewise (kinematically, the other robots
+moved under the terrain): ``<out>/<type>_<fall|stuck>_L<band>.mp4`` (the last ``--video_seconds`` before the fall or
+of the rollout), listed in ``<out>/failures.txt``.
 """
 
 # set before importing anything that defines Warp kernels (see play.py)
@@ -44,6 +55,13 @@ OUTCOMES = ("cross", "fall", "stuck")
 JITTER = ("action_d1", "action_d2", "joint_acc_rms", "reversals_per_s")
 REVERSAL_MIN_SPEED = 0.1
 """Joint speed [rad/s] both steps must exceed for a sign change of the joint velocity to count as a reversal."""
+DIFFICULTY_KEYS = ("height", "amplitude")
+"""Main parameter of a type in the per-difficulty mode: step, box or stair height, else the rough amplitude."""
+SETTLE_S = 2.0
+"""``--failures`` replays only falls after this time [s]; earlier ones follow from the spawn."""
+EDGE_M = 1.0
+"""``--failures``: a robot that failed within this distance [m] of its tile's edge counts as at the edge (its legs may
+be on the neighboring tile, of another type); only failures further inside are replayed."""
 
 
 def _t(x):
@@ -76,6 +94,161 @@ def summarize(rows: list[dict], lattices: dict[str, dict[str, tuple]]) -> list[s
     return lines
 
 
+def difficulty(lattice: dict[str, tuple], idx: tuple[int, ...]) -> float:
+    """Lattice position 0-1 of the type's main parameter (``DIFFICULTY_KEYS``, first one the lattice has)."""
+    keys = list(lattice)
+    key = next(k for k in DIFFICULTY_KEYS if k in lattice)
+    return idx[keys.index(key)] / max(len(lattice[key]) - 1, 1)
+
+
+def level_bands(tiles: list, lattices: dict, levels: int) -> dict[str, list[list[int]]]:
+    """Tile indices of each type in ``levels`` equal bands of its main parameter.
+
+    The band's middle tile comes first: the middle (by index) of the tiles whose main parameter is nearest the band's
+    center, so its other parameters are middling too. A band no value falls into stays empty.
+    """
+    bands = {name: [[] for _ in range(levels)] for name in lattices}
+    for t, (name, idx) in enumerate(tiles):
+        d = difficulty(lattices[name], idx)
+        b = min(int(d * levels + 1e-9), levels - 1)
+        bands[name][b].append((round(abs(d - (b + 0.5) / levels), 9), t))
+    out = {}
+    for name, type_bands in bands.items():
+        out[name] = []
+        for band in type_bands:
+            band = sorted(band)
+            nearest = [t for dist, t in band if dist == band[0][0]] if band else []
+            middle = nearest[len(nearest) // 2] if nearest else None
+            out[name].append(([middle] if band else []) + [t for _, t in band if t != middle])
+    return out
+
+
+def evaluate_levels(args, tiles, lattices, n, device, place, rollout, replay, resume_path) -> None:
+    """Per-difficulty mode: one rollout per type, ``args.robots`` robots per band spread over the band's tiles.
+
+    With ``--video``, then one clip per type and band, following a robot on the band's middle tile (run it with
+    ``--robots 1`` so that robot is alone on its tile). Writes ``levels.csv``, ``levels.txt`` and
+    ``<type>_L<band>.mp4``.
+    """
+    bands = level_bands(tiles, lattices, args.levels)
+    r = args.robots
+    rows, failures = [], []
+    for name, type_bands in bands.items():
+        env_tile = torch.zeros(n, dtype=torch.long)
+        for b, band in enumerate(type_bands):
+            if band:
+                env_tile[b * r : (b + 1) * r] = torch.tensor(band)[torch.arange(r) % len(band)]
+        place(env_tile.to(device))
+        record = {} if args.failures else None
+        outcome, means = rollout(args.seconds, record=record)
+        outcome, means = outcome.cpu(), {k: m.cpu() for k, m in means.items()}
+        keys = list(lattices[name])
+        if record is not None:
+            clip = round(args.video_seconds / args.step_dt)
+            settle = round(SETTLE_S / args.step_dt)
+            end = record["end"].cpu()
+            # distance of each robot's last pose on its tile to the tile's edge
+            final = record["pose"][(record["end"] - 1).clamp(min=0), torch.arange(n, device=device), :2]
+            edge = (args.half - (final - record["center"]).abs().amax(dim=1)).cpu()
+            early, at_edge = end < settle, edge < EDGE_M
+            counts = []
+            for b, band in enumerate(type_bands):
+                if band:
+                    sl = slice(b * r, (b + 1) * r)
+                    fell, stuck = outcome[sl] == 1, outcome[sl] == 2
+                    counts.append(
+                        f"L{b + 1} fall {int(fell.sum())} ({int((fell & early[sl]).sum())} early, "
+                        f"{int((fell & ~early[sl] & at_edge[sl]).sum())} at edge), "
+                        f"stuck {int(stuck.sum())} ({int((stuck & at_edge[sl]).sum())} at edge)"
+                    )
+            failures.append(f"{name:16s} " + "; ".join(counts))
+            for k, label in ((1, "fall"), (2, "stuck")):
+                # falls right after the spawn follow from it; at the edge the robot may be on the neighbor's terrain
+                hit = (outcome == k) & ~early & ~at_edge
+                if not hit.any():
+                    continue
+                e = int(hit.nonzero()[0])  # lowest band first (bands are contiguous env blocks)
+                b, last = e // r, int(end[e])
+                t = int(env_tile[e])
+                params = ", ".join(f"{key} {lattices[name][key][i]:g}" for key, i in zip(keys, tiles[t][1]))
+                in_band = int(hit[b * r : (b + 1) * r].sum())
+                path = os.path.join(args.out, f"{name}_{label}_L{b + 1}.mp4")
+                failures.append(
+                    f"{name:16s} replay {label:5s} L{b + 1}: {in_band}/{r} inside the tile; env {e}, tile {t} "
+                    f"({params}), {label} at {last * args.step_dt:.1f} s, {float(edge[e]):.1f} m from the edge"
+                )
+                print(failures[-1], flush=True)
+                replay(record, e, max(last - clip, 0), last, path)
+            del record
+        for b, band in enumerate(type_bands):
+            row = {"type": name, "level": b + 1, "tiles": len(band), "robots": r if band else 0}
+            if band:
+                for key, values in lattices[name].items():
+                    used = [values[tiles[t][1][keys.index(key)]] for t in band]
+                    if len(values) > 1:
+                        row[key] = f"{min(used):g}" + (f"-{max(used):g}" if max(used) != min(used) else "")
+                sl = slice(b * r, (b + 1) * r)
+                for k, label in enumerate(OUTCOMES):
+                    row[label] = float((outcome[sl] == k).float().mean())
+                for k, m in means.items():
+                    row[k] = float(m[sl].mean())
+            rows.append(row)
+        print(
+            f"{name}: " + ", ".join(f"L{x['level']} {x.get('cross', float('nan')):.2f}" for x in rows[-args.levels :])
+        )
+        if args.video:
+            for b, band in enumerate(type_bands):
+                if not band:
+                    continue
+                on_middle = [b * r + i for i in range(r) if int(env_tile[b * r + i]) == band[0]]
+                crossed = [e for e in on_middle if int(outcome[e]) == 0]
+                follow = crossed[0] if crossed else on_middle[0]
+                print(f"video {name} L{b + 1}: tile {band[0]} env {follow}", flush=True)
+                rollout(args.video_seconds, follow, os.path.join(args.out, f"{name}_L{b + 1}.mp4"))
+
+    keys = ["type", "level", "tiles", "robots", *OUTCOMES, "speed", *JITTER]
+    keys += sorted({k for row in rows for k in row} - set(keys))
+    with open(os.path.join(args.out, "levels.csv"), "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=keys)
+        writer.writeheader()
+        writer.writerows(rows)
+
+    def table(label: str) -> list[str]:
+        lines = [
+            f"{label} rate by difficulty band (L1 easiest)",
+            f"{'type':16s} " + " ".join(f"{'L' + str(b + 1):>5s}" for b in range(args.levels)),
+        ]
+        for name in lattices:
+            cells = [x.get(label) for x in rows if x["type"] == name]
+            lines.append(f"{name:16s} " + " ".join(f"{c:5.2f}" if c is not None else f"{'-':>5s}" for c in cells))
+        return lines + [""]
+
+    lines = [
+        f"policy {resume_path}",
+        f"{args.levels} difficulty bands x {r} robots per type, {args.seconds} s, cmd vx {args.vx} m/s, play mode",
+        "",
+        *table("cross"),
+        *table("fall"),
+        "band contents: tiles, parameter range",
+    ]
+    for x in rows:
+        params = [k for k in lattices[x["type"]] if k in x]
+        lines.append(
+            f"{x['type']:16s} L{x['level']}: {x['tiles']:2d} tiles; " + ", ".join(f"{k} {x[k]}" for k in params)
+        )
+    text = "\n".join(lines)
+    print(text, flush=True)
+    with open(os.path.join(args.out, "levels.txt"), "w") as f:
+        f.write(text + "\n")
+    if failures:
+        with open(os.path.join(args.out, "failures.txt"), "w") as f:
+            head = (
+                f"failures per band (early: fall before {SETTLE_S:g} s; at edge: within {EDGE_M:g} m of the tile "
+                "edge), and the replayed robot: first of the lowest band with a failure neither early nor at the edge"
+            )
+            f.write("\n".join([head, *failures]) + "\n")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out", required=True, help="Output directory.")
@@ -85,6 +258,13 @@ def main() -> None:
     parser.add_argument("--video", action="store_true", help="Also record one clip per terrain type.")
     parser.add_argument("--video_seconds", type=float, default=12.0, help="Clip length [s].")
     parser.add_argument("--eye", type=float, nargs=3, default=(-2.5, -2.5, 1.8), help="Camera offset [m].")
+    parser.add_argument(
+        "--levels", type=int, default=0, help="Per-difficulty mode: number of difficulty bands per type (0: per tile)."
+    )
+    parser.add_argument("--robots", type=int, default=1000, help="Per-difficulty mode: robots per type and band.")
+    parser.add_argument(
+        "--failures", action="store_true", help="Per-difficulty mode: replay one fall and one stuck robot per type."
+    )
     args, argv = parser.parse_known_args()
 
     from rsl_rl.runners import OnPolicyRunner
@@ -111,8 +291,8 @@ def main() -> None:
     sub_terrains = env_cfg.scene.terrain.terrain_generator.sub_terrains
     tiles = lattice_tiles(sub_terrains)
     lattices = {name: dict(cfg.lattice) for name, cfg in sub_terrains.items()}
-    args_cli.num_envs = len(tiles) * args.per_tile
-    if args.video:
+    args_cli.num_envs = args.levels * args.robots if args.levels else len(tiles) * args.per_tile
+    if args.video or args.failures:
         # the task draws env 0 only (for its training videos); the clips follow other envs
         env_cfg.sim.visualizer_cfgs.visible_env_indices = None
         args_cli.video = "viz"
@@ -149,16 +329,30 @@ def main() -> None:
             device, n = base.device, base.num_envs
             os.makedirs(args.out, exist_ok=True)
 
-            # env i -> tile i // per_tile, at a random spawn point of that tile (as the particle filter does)
-            env_tile = torch.arange(n, device=device) // args.per_tile
             spawn = terrain.flat_patches["spawn"].flatten(0, 1)
-            points = torch.randint(spawn.shape[1], (n,), device=device)
-            terrain.env_origins[:] = spawn[env_tile, points]
-            center = terrain.terrain_origins.reshape(-1, 3)[env_tile, :2]
+            tile_centers = terrain.terrain_origins.reshape(-1, 3)[:, :2]
             half = 0.5 * env_cfg.scene.terrain.terrain_generator.size[0]
+            placed = {}
 
-            def rollout(seconds: float, follow: int | None = None, path: str | None = None):
-                """Run all robots from a reset; returns per-env outcome index and per-env means of the metrics."""
+            def place(env_tile: torch.Tensor) -> None:
+                """Put env i at a random spawn point of tile ``env_tile[i]`` (as the particle filter does)."""
+                points = torch.randint(spawn.shape[1], (n,), device=device)
+                terrain.env_origins[:] = spawn[env_tile, points]
+                placed["center"] = tile_centers[env_tile]
+
+            def rollout(seconds: float, follow: int | None = None, path: str | None = None, record: dict | None = None):
+                """Run all robots from a reset; returns per-env outcome index and per-env means of the metrics.
+
+                ``record`` (a dict) is filled with every step's ``pose`` [steps, n, 7] and ``joint_pos``, and ``end``:
+                the step each env fell (its pose there is already the reset one), else the number of steps.
+                """
+                center = placed["center"]
+                num_steps = round(seconds / base.step_dt)
+                if record is not None:
+                    record["pose"] = torch.empty(num_steps, n, 7, device=device)
+                    record["joint_pos"] = torch.empty(num_steps, n, robot.num_joints, device=device)
+                    record["end"] = torch.full((n,), num_steps, dtype=torch.long, device=device)
+                    record["center"] = center
                 env.reset()
                 obs = env.get_observations()
                 outcome = torch.full((n,), 2, dtype=torch.long, device=device)  # stuck unless decided
@@ -178,7 +372,7 @@ def main() -> None:
                     )
                     eye = torch.tensor(args.eye, device=device)
                 with torch.inference_mode():
-                    for _ in range(round(seconds / base.step_dt)):
+                    for step_i in range(num_steps):
                         obs, _, dones, extras = env.step(policy(obs))
                         policy.reset(dones)
                         time_outs = extras.get("time_outs", torch.zeros_like(dones)).bool()
@@ -201,6 +395,12 @@ def main() -> None:
                         for k in JITTER:
                             sums[k] += step[k] * open_
                         prev_prev_a, prev_a, prev_v = prev_a, a.clone(), v.clone()
+                        if record is not None:
+                            record["pose"][step_i] = torch.cat(
+                                (_t(robot.data.root_pos_w), _t(robot.data.root_quat_w)), dim=1
+                            )
+                            record["joint_pos"][step_i] = _t(robot.data.joint_pos)
+                            record["end"][fell] = step_i
                         outcome[fell] = 1
                         outcome[crossed] = 0
                         open_ &= ~(fell | crossed | dones.bool())
@@ -220,6 +420,43 @@ def main() -> None:
                 means["speed"] = speed_sum / steps.clamp(min=1.0)
                 return outcome, means
 
+            def replay(record: dict, e: int, first: int, last: int, path: str) -> None:
+                """Write env ``e``'s recorded steps [first, last) back into the sim and film them (no physics), the
+                other robots moved 50 m down; the last frame is held for 1 s."""
+                import imageio_ffmpeg
+
+                viz = next(v for v in base.sim.visualizers if v.cfg.backend.visualizer_type in CAPTURE_VISUALIZER_TYPES)
+                eye = torch.tensor(args.eye, device=device)
+                ids = torch.tensor([e], device=device)
+                with torch.inference_mode():
+                    park = record["pose"][first].clone()
+                    park[:, 2] -= 50.0
+                    robot.write_root_pose_to_sim_index(root_pose=park)
+                    robot.write_root_velocity_to_sim_index(root_velocity=torch.zeros(n, 6, device=device))
+                    robot.write_joint_velocity_to_sim_index(velocity=torch.zeros(n, robot.num_joints, device=device))
+                    writer = None
+                    for k in list(range(first, last)) + [last - 1] * round(1.0 / base.step_dt):
+                        robot.write_root_pose_to_sim_index(root_pose=record["pose"][k, e : e + 1], env_ids=ids)
+                        robot.write_joint_position_to_sim_index(position=record["joint_pos"][k, e : e + 1], env_ids=ids)
+                        base.sim.forward()
+                        target = record["pose"][k, e, :3]
+                        base.sim.set_camera_view(tuple((target + eye).tolist()), tuple(target.tolist()))
+                        base.sim.render()
+                        frame = np.ascontiguousarray(np.asarray(viz.render_rgb_array())[..., :3])
+                        if writer is None:
+                            writer = imageio_ffmpeg.write_frames(
+                                path, (frame.shape[1], frame.shape[0]), fps=round(1.0 / base.step_dt)
+                            )
+                            writer.send(None)
+                        writer.send(frame)
+                    writer.close()
+
+            if args.levels:
+                args.step_dt, args.half = base.step_dt, half
+                evaluate_levels(args, tiles, lattices, n, device, place, rollout, replay, resume_path)
+                return
+
+            place(torch.arange(n, device=device) // args.per_tile)
             outcome, means = rollout(args.seconds)
             outcome = outcome.view(len(tiles), args.per_tile).cpu()
             means = {k: m.view(len(tiles), args.per_tile).cpu() for k, m in means.items()}

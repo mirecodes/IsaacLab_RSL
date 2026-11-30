@@ -57,3 +57,41 @@ class exponential_curriculum_factor(ManagerTermBase):
         for (event, param), (low, high) in self._event_ranges.items():
             env.event_manager.get_term_cfg(event).params[param] = (low * factor, high * factor)
         return factor
+
+
+class lin_vel_x_curriculum(ManagerTermBase):
+    """Raise the upper end of the forward-speed command range by ``step`` up to ``max_lin_vel_x`` [m/s] while the
+    robots track the fastest commands well (Rudin et al. 2022's command curriculum; user's design, 2026-11-29,
+    gate fixed 2026-11-30). Copied from
+    ``forge/velocity/a2_velocity/mdp/curriculums.py``.
+
+    The command term (a ``TerrainCappedVelocityCommand``) pools the per-step tracking kernel of robots commanded
+    near the top of the range on easy tiles. Once per maximum episode length its mean is compared with ``threshold``;
+    above it, the range grows. Judging only the fast commands keeps the range from growing while the robots stop at
+    the top speed (the 2026-11-29 gate pooled all commands, mostly slow and well tracked, and grew ANYmal D's range to
+    2 m/s where it stood still). Returns the current upper end (logged as ``Curriculum/<term>``).
+    """
+
+    def __init__(self, cfg: CurriculumTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        self._last_check = 0
+
+    def __call__(
+        self,
+        env: ManagerBasedRLEnv,
+        env_ids: Sequence[int],
+        command_name: str,
+        max_lin_vel_x: float,
+        step: float,
+        threshold: float,
+    ) -> float:
+        command = env.command_manager.get_term(command_name)
+        ranges = command.cfg.ranges
+        if env.common_step_counter - self._last_check >= env.max_episode_length:
+            steps = float(command.fast_steps)
+            if steps > 0 and float(command.fast_sum) / steps > threshold:
+                ranges.lin_vel_x = (ranges.lin_vel_x[0], min(ranges.lin_vel_x[1] + step, max_lin_vel_x))
+            command.fast_sum.zero_()
+            command.fast_steps.zero_()
+            self._last_check = env.common_step_counter
+        return ranges.lin_vel_x[1]
