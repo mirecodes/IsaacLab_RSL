@@ -27,6 +27,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+_BORDER_MAX_EDGE = 2.0
+"""Longest triangle edge [m] of the terrain border mesh (see :meth:`TerrainGenerator._add_terrain_border`)."""
+
 
 class TerrainGenerator:
     r"""Terrain generator to handle different terrain generation functions.
@@ -288,6 +291,10 @@ class TerrainGenerator:
         # update the faces to have minimal triangles
         selector = ~(np.asarray(border.triangles)[:, :, 2] < -0.1).any(1)
         border.update_faces(selector)
+        # split the border into small triangles: each strip is otherwise two triangles over 100 m long, on which
+        # Newton's box-versus-triangle contact can return a contact point tens of metres away and drive the
+        # simulation state to NaN
+        border = border.subdivide_to_size(max_edge=_BORDER_MAX_EDGE)
         # add the border to the list of meshes
         self.terrain_meshes.append(border)
 

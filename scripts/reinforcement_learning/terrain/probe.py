@@ -46,12 +46,12 @@ def check(tag: str, ok: bool, message: str) -> None:
 
 
 def parse():
-    from isaaclab_tasks.forge.terrain import TERRAINS, task_id
+    from isaaclab_tasks.forge.terrain import LEGACY_TERRAINS, TERRAINS, task_id
 
     parser = argparse.ArgumentParser(description="Terrain-map simulator probes.")
     parser.add_argument("probe", choices=list(DEFAULT_TERRAIN))
     parser.add_argument("out", nargs="?", default=None, help="view: output directory.")
-    parser.add_argument("--terrain", choices=TERRAINS, default=None, help="Terrain type (default: one per probe).")
+    parser.add_argument("--terrain", choices=[*TERRAINS, *LEGACY_TERRAINS], default=None, help="Terrain type (default: one per probe).")
     parser.add_argument("--collapse_mode", choices=["soften", "disable"], default="soften")
     parser.add_argument("--mesh", action="store_true", help="Collide against the triangle mesh, not heightfields.")
     parser.add_argument("--set", nargs="*", default=[], help="TerrainWorldCfg overrides, e.g. rocks.dynamic_rocks=0.")

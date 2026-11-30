@@ -80,10 +80,11 @@ def build(terrain: str, seed: int = 42, **overrides):
 
 
 def main():
-    from isaaclab_tasks.forge.terrain import TERRAINS
+    from isaaclab_tasks.forge.terrain import LEGACY_TERRAINS, TERRAINS
 
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("terrain", nargs="?", choices=[*TERRAINS, "all"], default="all")
+    # "all": the catalog, not the legacy types
+    parser.add_argument("terrain", nargs="?", choices=[*TERRAINS, *LEGACY_TERRAINS, "all"], default="all")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--out", default="logs/terrain/build", help="Output directory.")
     parser.add_argument("--plot", default=None, help="Only redraw this map description (yaml).")

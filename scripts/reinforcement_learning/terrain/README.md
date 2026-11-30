@@ -17,20 +17,30 @@ these tasks like any other (tested with `SandField`).
 
 ## Terrain types
 
-| Type | Task suffix | Zone | Runtime physics |
-| --- | --- | --- | --- |
-| `rough_field` | `RoughField` | rigid | – |
-| `pit_field` | `PitField` | rigid | – |
-| `stub_field` | `StubField` | rigid | – |
-| `rough_slope` | `RoughSlope` | rigid | – |
-| `rough_stairs` | `RoughStairs` | rigid | – |
-| `slip_slope` | `SlipSlope` | slip | low foot friction |
-| `sand_field` | `SandField` | sand | compliant slabs, drag |
-| `gravel_field` | `GravelField` | rigid | dynamic rocks |
-| `crust_collapse` | `CrustCollapse` | sand | slabs, drag, collapsing crusts |
+Terrain types take the ANYmal D lattice terrains (the difficulty sets the shape); event types put gentle hills under
+one runtime event (the difficulty sets the event). Details: `forge/terrain/REPORT.md` §3.3.
 
-`rough_slope` and `rough_stairs` rows run from 0 deg (first row) to 45 deg (last row) and chain into one hillside
-along x; the columns listed in `smooth_tiles` are plain, the others rough.
+| Group | Type | Task suffix | Zone | Runtime physics |
+| --- | --- | --- | --- | --- |
+| terrain | `rough_field` | `RoughField` | rigid | – |
+| terrain | `boxes` | `Boxes` | rigid | – |
+| terrain | `grid_steps` | `GridSteps` | rigid | – |
+| terrain | `rough_discrete` | `RoughDiscrete` | rigid | – |
+| terrain | `large_steps` | `LargeSteps` | rigid | – |
+| terrain | `stairs` | `Stairs` | rigid | – |
+| terrain | `random_stairs` | `RandomStairs` | rigid | – |
+| terrain | `rough_slope` | `RoughSlope` | rigid | – |
+| terrain | `ice_field` | `IceField` | ice | icy checkerboard cells |
+| event | `slip_field` | `SlipField` | slip | random low foot friction |
+| event | `slip_slope` | `SlipSlope` | slip | random low foot friction |
+| event | `sand_field` | `SandField` | sand | compliant slabs, drag |
+| event | `crust_collapse` | `CrustCollapse` | sand | slabs, drag, collapsing crusts |
+| legacy | `pit_field`, `stub_field`, `rough_stairs` | `PitField`, ... | rigid | – |
+| legacy | `gravel_field` | `GravelField` | rigid | dynamic rocks |
+
+`rough_slope` (and the legacy `rough_stairs`) rows run from 0 deg (first row) to 45 deg (last row) and chain into one
+hillside along x; the columns listed in `smooth_tiles` are plain, the others rough. `slip_slope` is a fixed 15 deg.
+`build.py all` builds the catalog; legacy types are built by name.
 
 ## Commands
 

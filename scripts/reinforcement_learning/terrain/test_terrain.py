@@ -23,16 +23,17 @@ from build import build, plot_map  # noqa: E402
 
 from isaaclab.terrains.height_field.utils import to_discrete_units  # noqa: E402
 
-from isaaclab_tasks.forge.terrain import TERRAINS, task_id  # noqa: E402
+from isaaclab_tasks.forge.terrain import LEGACY_TERRAINS, TERRAINS, task_id  # noqa: E402
 from isaaclab_tasks.forge.terrain.mdp.generator import TerrainMap, write_meta  # noqa: E402
 from isaaclab_tasks.forge.terrain.templates.common import Grid, lerp, noise  # noqa: E402
 from isaaclab_tasks.forge.terrain.templates.gravel_field import rock_mesh  # noqa: E402
 from isaaclab_tasks.forge.terrain.templates.sand import RIM  # noqa: E402
-from isaaclab_tasks.forge.terrain.world_cfg import TerrainWorldCfg, default_terrains  # noqa: E402
+from isaaclab_tasks.forge.terrain.world_cfg import TerrainWorldCfg, default_terrains, legacy_terrains  # noqa: E402
 
 HS, VS = 0.03, 0.005
-INCLINES = ("rough_slope", "rough_stairs", "slip_slope")
-"""Templates whose edge band follows a base profile instead of z = 0 (the rows chain into one hillside)."""
+INCLINES = ("rough_stairs",)
+"""Templates whose edge band follows a base profile instead of z = 0 (the rows chain into one hillside; the slopes
+are pits with the edge band at 0 since 2026-11-30)."""
 
 
 def test_stress_tiers():
@@ -63,22 +64,25 @@ def field(tmp_path_factory):
 
 def tile(name, difficulty=1.0, **kwargs):
     """Generate one tile of a template directly; returns (cfg with features and heights, origin)."""
-    cfg = default_terrains()[name].replace(name=name, size=(24.0, 24.0), horizontal_scale=HS, vertical_scale=VS,
-                                           **kwargs)  # fmt: skip
+    cfg = TerrainWorldCfg().terrains[name].replace(name=name, size=(24.0, 24.0), horizontal_scale=HS,
+                                                   vertical_scale=VS, **kwargs)  # fmt: skip
     _, origin = cfg.function(difficulty, cfg)
     return cfg, origin
 
 
 def test_catalog_matches_registration():
     assert tuple(default_terrains()) == TERRAINS
+    assert tuple(legacy_terrains()) == LEGACY_TERRAINS
     assert task_id("stub_field", "A2Robust") == "IsaacContrib-Terrain-StubField-A2Robust"
+    assert task_id("grid_steps", "A2Robust") == "IsaacContrib-Terrain-GridSteps-A2Robust"
 
 
 def test_layout_and_files(field):
     meta, out = field["meta"], field["out"]
     assert (out / "a.yaml").exists() and (out / "a.png").exists()
     assert meta["num_rows"] == 5 and meta["num_cols"] == 5 and meta["terrain"] == "rough_field"
-    assert sorted({t["difficulty"] for t in meta["tiles"]}) == [0.4, 0.55, 0.7, 0.85, 1.0]
+    # rough_field spans the lattice's whole range (its own difficulty_range), not the world's 0.4-1.0
+    assert sorted({t["difficulty"] for t in meta["tiles"]}) == [0.0, 0.25, 0.5, 0.75, 1.0]
     print(f"[T1] generation time: {field['seconds']:.1f} s for 5x5 rough-field tiles")
     assert field["seconds"] < 60.0
 
@@ -96,7 +100,7 @@ def test_tiles_of_a_level_differ(field):
         assert all(not np.array_equal(first, heights[(row, col)]) for col in range(1, 5)), row
 
 
-@pytest.mark.parametrize("terrain", TERRAINS)
+@pytest.mark.parametrize("terrain", (*TERRAINS, *LEGACY_TERRAINS))
 def test_edges_and_platforms(terrain):
     """Every template: the 1 m edge band is the base profile (z = 0, or an incline's ``b(x)``), the tiles meet
     without a step (also across chained rows), and the spawn platform is flat."""
@@ -126,8 +130,8 @@ def test_edges_and_platforms(terrain):
 
 def test_noise_correlation_amplitude_and_facets():
     for unit, amp in ((0.15, 0.05), (0.3, 0.1), (0.5, 0.18)):
-        cfg = default_terrains()["pit_field"].replace(name="pit_field", size=(24.0, 24.0), horizontal_scale=HS,
-                                                      vertical_scale=VS)  # fmt: skip
+        cfg = legacy_terrains()["pit_field"].replace(name="pit_field", size=(24.0, 24.0), horizontal_scale=HS,
+                                                     vertical_scale=VS)  # fmt: skip
         h = noise(Grid(cfg, 1.0), unit, amp, 1)
         z = h - h.mean()
         # e-folding length of the autocorrelation along x
@@ -217,16 +221,21 @@ def test_sand_slab_meets_hardpan(terrain):
 
 
 def test_inclines():
-    """Rows from 0 to 45 deg: the plain slope's gradient beyond the landing, and the stairs' riser."""
+    """Rows from 0 to 45 deg: the plain pit's walls rise at the set angle away from the platform in all four
+    directions, with no row lift; and the legacy stairs' riser."""
     _, generator, meta, _ = build("rough_slope", 42, tiles_per_level=1)
     assert [t["difficulty"] for t in meta["tiles"]] == [0.0, 0.25, 0.5, 0.75, 1.0]
     for t in meta["tiles"]:
-        h = generator.tile_heights[(t["row"], 0)][:, 400]
-        grad = np.diff(h[650:750]).mean() / HS
-        print(f"[T1] rough_slope row {t['row']}: {np.degrees(np.arctan(grad)):.1f} deg (set "
-              f"{t['features']['slope_deg']:.1f}), lift {generator.row_lift[t['row']]:.2f} m")  # fmt: skip
-        assert abs(grad - np.tan(np.radians(t["features"]["slope_deg"]))) < 0.01
-        assert t["features"]["smooth"]
+        h = generator.tile_heights[(t["row"], 0)]
+        c = (h.shape[0] - 1) // 2
+        # 4.5-7.5 m from the center: +x, -x, +y, -y, each rising outward
+        walls = [h[c + 150 : c + 250, c], h[c - 150 : c - 250 : -1, c], h[c, c + 150 : c + 250], h[c, c - 150 : c - 250 : -1]]
+        grads = [np.diff(w).mean() / HS for w in walls]
+        print(f"[T1] rough_slope row {t['row']}: {np.degrees(np.arctan(min(grads))):.1f}-"
+              f"{np.degrees(np.arctan(max(grads))):.1f} deg (set {t['features']['slope_deg']:.1f}), "
+              f"depth {t['features']['depth']:.2f} m")  # fmt: skip
+        assert all(abs(g - np.tan(np.radians(t["features"]["slope_deg"]))) < 0.01 for g in grads)
+        assert t["features"]["smooth"] and generator.row_lift[t["row"]] == 0.0 and h[0, 0] == 0.0
     cfg, _ = tile("rough_stairs", 1.0)
     assert abs(cfg.features["riser"] - 0.25) < 1e-9 and cfg.features["steps"] > 30
     flight = cfg.heights[:, 400]
@@ -237,15 +246,53 @@ def test_inclines():
     assert np.abs(rough.heights[[0, -1]] - cfg.heights[[0, -1]]).max() <= VS
 
 
-def test_rough_field_octaves():
-    """Folds: the relief smoothed over 1 m still spans several times the fine amplitude; fine bumps on top."""
-    cfg, _ = tile("rough_field", 1.0)
-    h = cfg.heights
-    k = round(1.0 / HS)
-    coarse = h[: h.shape[0] // k * k, : h.shape[1] // k * k].reshape(h.shape[0] // k, k, -1, k).mean((1, 3))
-    fine = np.abs(np.diff(h, axis=0)).mean()
-    print(f"[T1] rough_field d=1: 1 m-smoothed range {np.ptp(coarse):.2f} m, mean pixel step {fine * 100:.2f} cm")
-    assert np.ptp(coarse) > 6 * lerp(cfg.amplitude, 1.0) and fine > 0.002
+def test_rough_field_hills():
+    """Hills: heights within A + r, a relief of the order of A, and steeper and higher at the hard end."""
+    relief = []
+    for d in (0.0, 1.0):
+        cfg, _ = tile("rough_field", d)
+        h, amp, r = cfg.heights, lerp(cfg.hill_amplitude, d), lerp(cfg.roughness, d)
+        slope = np.degrees(np.arctan(np.percentile(np.hypot(*np.gradient(h, HS)), 95)))
+        print(f"[T1] rough_field d={d}: range {np.ptp(h):.2f} m (A {amp:.2f} m, r {r:.3f} m), p95 slope {slope:.0f} deg")
+        assert np.abs(h).max() <= amp + r + VS and np.ptp(h) > 0.5 * amp
+        relief.append((np.ptp(h), slope))
+    assert relief[1][0] > relief[0][0] and relief[1][1] > relief[0][1]
+
+
+def test_step_templates():
+    """The ported lattice steps: terraces on multiples of the step, two levels, boxes and cells within their height."""
+    cfg, _ = tile("rough_discrete", 1.0)
+    step = lerp(cfg.step, 1.0)
+    assert np.abs(cfg.heights / step - np.round(cfg.heights / step)).max() * step <= VS
+    assert len(np.unique(np.round(cfg.heights / step))) >= 3
+    cfg, _ = tile("large_steps", 1.0)
+    levels = np.unique(cfg.heights)
+    assert len(levels) == 2 and levels[0] == 0.0 and abs(levels[1] - lerp(cfg.step_height, 1.0)) <= VS
+    cfg, _ = tile("boxes", 1.0)
+    boxes = cfg.features["boxes"]
+    tallest = lerp(cfg.box_height, 1.0)
+    print(f"[T1] boxes d=1: {len(boxes)} boxes, max height {cfg.heights.max():.3f} m (box height {tallest:.3f} m)")
+    assert len(boxes) > 50 and cfg.heights.max() <= tallest + VS and cfg.heights.min() == 0.0
+    cfg, _ = tile("grid_steps", 1.0)
+    cells = len(np.unique(cfg.heights))
+    print(f"[T1] grid_steps d=1: {cells} distinct cell heights, max {cfg.heights.max():.3f} m")
+    assert cfg.heights.max() <= lerp(cfg.step_height, 1.0) + VS and cells > 50
+
+
+def test_pyramid_stairs():
+    """Every tile a pit (no ``down_tiles`` by default): the platform at the bottom; a ``down_tiles`` column puts it on
+    top; the outer ground at 0; one level per step; random stairs vary the risers."""
+    for col, sign, down in ((0, -1, []), (1, -1, []), (1, 1, [1])):
+        cfg, _ = tile("stairs", 1.0, tile=col, down_tiles=down)
+        f, h = cfg.features, cfg.heights
+        c = (np.array(h.shape) - 1) // 2
+        print(f"[T1] stairs d=1 tile {col}: {f['steps']} steps of {f['step_height']:.3f} m, platform {h[c[0], c[1]]:.2f} m")
+        assert f["down"] == (sign > 0) and f["steps"] >= 10
+        assert h[c[0], c[1]] == pytest.approx(sign * f["steps"] * f["step_height"], abs=VS)
+        assert len(np.unique(h)) == f["steps"] + 1 and h[0, 0] == 0.0
+    cfg, _ = tile("random_stairs", 1.0)
+    risers = np.abs(np.diff(np.unique(cfg.heights)))
+    assert risers.std() > 0.1 * risers.mean()
 
 
 def test_ice_field_checkerboard():
@@ -289,7 +336,7 @@ def test_knob_change_from_world_cfg():
     """T5: a template knob and the grid shape, changed from TerrainWorldCfg alone."""
     _, base, _, _ = build("rough_field", 1, num_levels=1, tiles_per_level=2)
     terrains = default_terrains()
-    terrains["rough_field"].unit_size = (0.4, 0.4)
+    terrains["rough_field"].hill_amplitude = (0.5, 0.5)
     world, changed, meta, _ = build("rough_field", 1, num_levels=1, tiles_per_level=2, terrains=terrains)
     assert meta["num_rows"] == 1 and meta["num_cols"] == 2 and world.num_envs == 2 * world.robots_per_tile
     assert not np.array_equal(changed.tile_heights[(0, 0)], base.tile_heights[(0, 0)])

@@ -14,6 +14,7 @@ import trimesh
 from isaaclab.terrains import (
     FlatPatchSamplingCfg,
     MeshFileTerrainCfg,
+    MeshPlaneTerrainCfg,
     MeshRepeatedBoxesTerrainCfg,
     MeshStarTerrainCfg,
     TerrainGenerator,
@@ -81,6 +82,32 @@ def test_generation_star_terrain():
     assert actual_size[1] == pytest.approx(cfg.size[1] * cfg.num_cols + 2 * cfg.border_width)
     # check the sub-terrain origin is at the center of the terrain
     assert terrain_generator.terrain_origins.shape == (cfg.num_rows, cfg.num_cols, 3)
+
+
+def test_border_is_made_of_small_triangles():
+    """The border around the sub-terrains is split into triangles no longer than 2 m and still covers its area.
+
+    Two triangles per border strip, over 100 m long, let Newton's box-versus-triangle contact return contact points
+    tens of metres away from the colliding box, which drove single environments to NaN.
+    """
+    cfg = TerrainGeneratorCfg(
+        seed=0,
+        size=(8.0, 8.0),
+        border_width=20.0,
+        num_rows=2,
+        num_cols=3,
+        use_cache=False,
+        sub_terrains={"flat": MeshPlaneTerrainCfg(proportion=1.0)},
+    )
+    terrain_generator = TerrainGenerator(cfg=cfg)
+    # the border is the last mesh added to the terrain
+    border = terrain_generator.terrain_meshes[-1]
+    edges = np.linalg.norm(border.vertices[border.edges[:, 0]] - border.vertices[border.edges[:, 1]], axis=1)
+    assert edges.max() <= 2.0 + 1e-6
+    # the walkable top surface keeps its area: the full extent minus the sub-terrain grid
+    top = np.abs(border.face_normals[:, 2]) > 0.99
+    expected = (2 * 8.0 + 2 * 20.0) * (3 * 8.0 + 2 * 20.0) - (2 * 8.0) * (3 * 8.0)
+    assert border.area_faces[top].sum() == pytest.approx(expected)
 
 
 @pytest.mark.parametrize(
