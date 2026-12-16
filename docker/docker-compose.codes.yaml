@@ -9,3 +9,10 @@
             source: ${HOME}/hyeslee/results
             target: /workspace/results
         user: "0:0"
+      # Kit image for keyboard play on the Linux workstation (scripts/forge/play_keyboard.sh)
+      isaac-lab-base:
+        volumes:
+          # fetched Euler checkpoints, read by play_keyboard.sh through LOGS=/workspace/results/fetch/isaaclab3/rsl_rl
+          - type: bind
+            source: ${HOME}/hyeslee/results
+            target: /workspace/results

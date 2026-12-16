@@ -8,24 +8,31 @@
 # Usage (from the repository root, see scripts/forge/README.md):
 #
 #   bash scripts/forge/play_keyboard.sh list
-#   bash scripts/forge/play_keyboard.sh <policy> [type:level|random] [extra play_keyboard.py args]
+#   bash scripts/forge/play_keyboard.sh <policy> [type[:level]|random] [extra play_keyboard.py args]
 #
 #   base[:<version>]         base walking policy, run *_a2_blind_<version> (default hip01_long), on the fault-safe
 #                            task with its fault-vector inputs zero-padded (--widen)
 #   fault-safe[:<version>]   fault-safe policy, run *_hz_a2_<version> (default c1), on the task it was trained on
 #   student[:<version>]      blind student of Unitree's A2 recipe, run *_a2u_student_<version> (default s0), on its
-#                            own task (no fault keys)
+#                            own task (no fault keys) with our terrain map (forge/terrain) in place of Unitree's
 #   path/to/model_<N>.pt     any checkpoint (add --task, and --widen for a walking policy)
 #
 # A version picks the newest run of that name with a checkpoint, and its last model. Checkpoints are read from
 # $LOGS, default the `euler fetch` copy ../../results/fetch/isaaclab3/rsl_rl (the workspace's results/fetch).
 set -euo pipefail
 
-usage="usage: play_keyboard.sh list | <base|fault-safe|student[:version] | model.pt> [type:level|random] [args...]"
+usage="usage: play_keyboard.sh list | <base|fault-safe|student[:version] | model.pt> [type[:level]|random] [args...]"
 policy=${1:?$usage}
 terrain=${2:-random}
 shift $(($# < 2 ? $# : 2))
 logs=${LOGS:-../../results/fetch/isaaclab3/rsl_rl}
+# inside the isaac-lab-base container (docker/docker-compose.codes.yaml) the fetch copy is mounted under /workspace
+[ -n "${LOGS:-}" ] || [ -d "$logs" ] || logs=/workspace/results/fetch/isaaclab3/rsl_rl
+# Isaac Sim's own interpreter when `python` alone cannot import it (the isaac-lab-base container)
+python_cmd=${PYTHON:-python}
+if [ -z "${PYTHON:-}" ] && command -v isaaclab >/dev/null && ! python -c "import isaacsim" 2>/dev/null; then
+    python_cmd="isaaclab -p"
+fi
 # one experiment folder per task variant
 base_runs="$logs/a2_blind/*_a2_blind_"
 safe_runs="$logs/recovery_a2_blind_*/*_hz_a2_"
@@ -71,5 +78,5 @@ esac
 echo "policy $checkpoint"
 echo "task $task, terrain $terrain"
 
-${PYTHON:-python} scripts/forge/play_keyboard.py --task "$task" --checkpoint "$(realpath "$checkpoint")" --viz kit \
+$python_cmd scripts/forge/play_keyboard.py --task "$task" --checkpoint "$(realpath "$checkpoint")" --viz kit \
     ${args[@]+"${args[@]}"} "$@"
