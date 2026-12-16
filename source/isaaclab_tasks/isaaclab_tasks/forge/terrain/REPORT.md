@@ -206,6 +206,71 @@ clamped to the tile grid), dropped 1 cm above the highest ground under them. The
 The event's per-foot state (`foot_mu`, `low_mu`, `on_ice`, `in_sand`, `collapse_event`) is public, for analyses
 that want it (`scripts/forge/surveillance/collect.py` logs it).
 
+### 3.5 Look by difficulty
+
+A tile's difficulty `d` (0 easiest, 1 hardest) moves every `(min, max)` knob of its type linearly, `lo + d (hi - lo)`;
+features drawn per instance (boxes, cells, sand patches) take `U(min, lerp(d))`, so a hard tile still holds small
+ones. Each catalog type of the **terrain** group, and `ice_field`, `slip_field` and `sand_dunes`, sets its own range
+(0, 1), which wins over the map's (0.4, 1.0): their rows on the 5 x 5 map are 0, 0.25, 0.5, 0.75, 1. `sand_field`,
+`crust_collapse` and `slip_slope` use the map's range: 0.4, 0.55, 0.7, 0.85, 1. Values `d` outside [0, 1] extrapolate
+the knobs past the tuned hard end (`rough_slope` at `d` = 2 asks for a 90 deg wall); `play_keyboard.py` refuses them.
+
+What changes, at d = 0 / 0.5 / 1 (knob values, A2 scale; the platform depth measured on the rendered tiles):
+
+| Type | What the difficulty sets | d = 0 | d = 0.5 | d = 1 |
+| --- | --- | --- | --- | --- |
+| `rough_field` | hill frequency, height, roughness | gentle swell: f 0.2 1/m, A 0.17 m, smooth (0.22 m relief, p95 slope 7 deg) | hills every ~2.5 m: f 0.4, A 0.48 m, r 2.2 cm (0.62 m, 23 deg) | dense steep mounds: f 0.6, A 0.78 m, r 4.3 cm (1.0 m, 43 deg) |
+| `boxes` | box count and height | 10 boxes per 64 m², up to 4 cm | 25, up to 13 cm | 40, up to 22 cm (sides 0.4-1.5 m at every d) |
+| `grid_steps` | cell size and height | cells 0.61 m, U(0, 4 cm) | 0.39 m, U(0, 20 cm) | 0.17 m, U(0, 35 cm): foot-sized pillars |
+| `rough_discrete` | hill height and terrace step | terraces of 1.7 cm on 0.26 m hills | 9.5 cm on 0.56 m | 17 cm on 0.87 m |
+| `large_steps` | step height, blob size | flat | 17 cm ledges, blobs of ~3 m (f 0.3) | 35 cm, ~2.5 m blobs (f 0.4) |
+| `stairs` | riser, tread | risers 0.9 cm, treads 0.87 m: a ramp | 10 cm, 0.54 m | 19 cm, 0.22 m |
+| `random_stairs` | as `stairs` | as `stairs`, each step x N(1, 0.2) | | |
+| `rough_slope` | wall angle | flat (gentle hills on columns 2-4) | 22.5 deg | 45 deg |
+| `ice_field` | ice friction only | ice cells mu 0.30 | 0.175 | 0.05 (`GENTLE` hills, the same at every d) |
+| `slip_field` | slip friction only | 25 % of touchdowns mu U(0.05, 0.35) | U(0.04, 0.30) | U(0.03, 0.25) |
+| `slip_slope` | slip friction only | as `slip_field`, on a fixed 15 deg pit | | |
+| `sand_field` | patch share and depth, drag | 25 % of cells sand, up to 8 cm deep, drag 20 N s/m, suction 30 | 35 %, 14 cm, 50, 90 | 45 %, 20 cm, 80, 150 |
+| `crust_collapse` | as `sand_field`, collapse load | `sand_field`, 40 % crusts, collapse at 1.5 x foot load | 2.25 x | 3 x |
+| `sand_dunes` | soil softness | firm soil, xi 5.0e6 Pa/m | 1.6e6 | loose sand, 5.15e5 (`GENTLE` hills) |
+
+The pits grow with the tile, since their walls run from the platform to the edge band. Platform depth below the
+outer ground:
+
+| Type | Tile | d = 0 | d = 0.25 | d = 0.5 | d = 0.75 | d = 1 |
+| --- | --- | --- | --- | --- | --- | --- |
+| `stairs` | 24 m (maps) | 0.1 m | 0.5 m | 1.3 m | 2.8 m | 6.3 m |
+| `stairs` | 72 m (keyboard play with a level) | 0.2 m | 1.9 m | 4.5 m | 9.3 m | 21 m |
+| `rough_slope` | 24 m | 0 | 1.3 m | 2.7 m | 4.3 m | 6.5 m |
+| `rough_slope` | 72 m | 0 | 4.7 m | 9.7 m | 16 m | 23 m |
+| `slip_slope` | 24 m / 72 m | 1.7 m / 6.3 m at every d | | | | |
+
+One tile per difficulty (24 m, seed 42, column 2): from above, shaded and colored by height (colors are per type, the
+same in all five panels), and the height profile along the dashed line 4 m off the center. The event types look the
+same at every `d`: their difficulty acts at run time (§3.4). Regenerate with
+`scripts/forge/terrain/render_levels.py` (also prints the relief and slope of every tile; `--tile_size 72` for the
+keyboard-play tile).
+
+**Terrain group**
+
+<img src="images/levels/rough_field.jpg" width="900">
+<img src="images/levels/boxes.jpg" width="900">
+<img src="images/levels/grid_steps.jpg" width="900">
+<img src="images/levels/rough_discrete.jpg" width="900">
+<img src="images/levels/large_steps.jpg" width="900">
+<img src="images/levels/stairs.jpg" width="900">
+<img src="images/levels/random_stairs.jpg" width="900">
+<img src="images/levels/rough_slope.jpg" width="900">
+
+**Event group** (and `ice_field`)
+
+<img src="images/levels/ice_field.jpg" width="900">
+<img src="images/levels/slip_field.jpg" width="900">
+<img src="images/levels/slip_slope.jpg" width="900">
+<img src="images/levels/sand_field.jpg" width="900">
+<img src="images/levels/crust_collapse.jpg" width="900">
+<img src="images/levels/sand_dunes.jpg" width="900">
+
 ## 4. Deviations
 
 ### 4.1 Forced by the installed stack
@@ -359,6 +424,18 @@ touched the stairs and slopes at the platform edge within 1 s); dynamic rocks 15
 
 ## 6. Changelog
 
+- 2026-12-16: Soil fix: the soft-contact hook (`mdp/soft_contact/soft_contact_articulation.py`, copied code, second
+  changed line) looked for the terrain by its prim path, but `newton_manager` adds the terrain converted to a
+  heightfield without a label, so it found none ("no global collision shape ... soft envs keep rigid ground contact")
+  and the feet kept their rigid contact on `sand_dunes`: hills that looked and felt like `rough_field`, plus RFT forces
+  on top. It now also takes every global heightfield as terrain. Checked in keyboard play (A2 Unitree student,
+  72 m tile, seed 7, standing): rigid ground holds the feet at their 0.032 m radius; `sand_dunes` d = 1 lets them sink
+  to -0.02 to -0.09 m, the base 5 cm lower. At d = 0 (firm, xi 5e6 Pa/m) the soil threw the robot (base to 0.74 m,
+  feet to 1 m within 0.5 s) and it landed on its back: not resolved. Runs before this fix on `sand_dunes` had no soil
+  contact.
+- 2026-12-16: §3.5 Look by difficulty: what each catalog type's difficulty sets, pit depths by tile size, and renders
+  of every type at d = 0, 0.25, 0.5, 0.75, 1 (`images/levels/`, `scripts/forge/terrain/render_levels.py`). Reason:
+  the user's request (how a map looks by difficulty, for keyboard play on one level).
 - 2026-12-16: New type `sand_dunes`: whole-ground granular soil under 3D-RFT (Agarwal et al. 2023), copied unchanged
   from LunarLeaper (`lunarleaper-isaaclab` `56c1e79`, `assets/soft_contact/` without the Chrono model) into
   `mdp/soft_contact` (**Copied from**; lab-private code; one line changed: the MODEL_INIT hook gets the Newton
