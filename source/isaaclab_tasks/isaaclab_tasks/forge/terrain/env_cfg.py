@@ -24,9 +24,11 @@ from isaaclab.utils import configclass, to_dict
 
 from isaaclab_tasks.forge.velocity.a2_velocity.energy_env_cfg import A2EnergyTeacherRoughEnvCfg
 from isaaclab_tasks.forge.velocity.a2_velocity.robust_env_cfg import A2RobustTeacherEnvCfg
+from isaaclab_tasks.forge.velocity.a2_velocity.robust_stock_env_cfg import A2RobustStockFootRayFastBlindHipEnvCfg
 
 from .mdp import events
 from .mdp.generator import TerrainGridImporterCfg
+from .mdp.soft_contact import RFT3DModelCfg, as_soft_contact_cfg
 from .templates.gravel_field import rock_mesh
 from .world_cfg import TerrainWorldCfg
 
@@ -85,6 +87,17 @@ def apply_terrain(env_cfg, world: TerrainWorldCfg, robust_commands: bool) -> Non
     )
     env_cfg.scene.rocks = rocks_cfg(world) if world.has_dynamic_rocks else None
 
+    # -- soil: the feet and calves lose their rigid terrain contact and take 3D-RFT forces instead (the terrain event
+    # sets the soil scaling per foot from the tile under it)
+    if world.is_soil:
+        env_cfg.scene.robot = as_soft_contact_cfg(
+            env_cfg.scene.robot,
+            rft_bodies=dict(world.soil.bodies),
+            soft_env_filtered_bodies=list(world.soil.filtered),
+            terrain_prim_path=old.prim_path,
+            contact_model=RFT3DModelCfg(soil_scaling_factor_init=world.soil.xi[0]),
+        )
+
     # -- spawn: on the platform, any heading, at rest
     env_cfg.scene.robot.init_state.pos = (0.0, 0.0, world.spawn_height)
     half = world.spawn_radius / math.sqrt(2.0)
@@ -101,8 +114,9 @@ def apply_terrain(env_cfg, world: TerrainWorldCfg, robust_commands: bool) -> Non
         command.ranges.lin_vel_y = world.lin_vel_y
         command.ranges.ang_vel_z = world.ang_vel_z
 
-    # -- events: no disturbances; the terrain event owns the foot friction and the feet's external wrench
-    for name in ("foot_friction", "push_robot", "base_external_force_torque"):
+    # -- events: no disturbances; the terrain event owns the foot friction and the feet's external wrench; the lattice
+    # tasks' traversability labels feed the curriculum removed above
+    for name in ("foot_friction", "push_robot", "base_external_force_torque", "terrain_traversability"):
         setattr(env_cfg.events, name, None)
     setattr(
         env_cfg.events,
@@ -120,12 +134,13 @@ def apply_terrain(env_cfg, world: TerrainWorldCfg, robust_commands: bool) -> Non
         ),
     )
 
-    # -- observations: the policy's privileged friction now comes from the terrain event
-    policy = env_cfg.observations.policy
-    for name in ("foot_friction", "friction"):
-        term = getattr(policy, name, None)
-        if term is not None:
-            term.params["event_name"] = events.EVENT
+    # -- observations: the privileged friction (``policy`` group, or ``privileged`` for the blind walker) now comes
+    # from the terrain event
+    for group in vars(env_cfg.observations).values():
+        for name in ("foot_friction", "friction"):
+            term = getattr(group, name, None)
+            if term is not None:
+                term.params["event_name"] = events.EVENT
 
 
 @configclass
@@ -153,7 +168,18 @@ class A2EnergyTerrainEnvCfg(A2EnergyTeacherRoughEnvCfg):
         apply_terrain(self, self.terrain_world, robust_commands=False)
 
 
-POLICIES = {"A2Robust": A2RobustTerrainEnvCfg, "A2Energy": A2EnergyTerrainEnvCfg}
+@configclass
+class A2BlindTerrainEnvCfg(A2RobustStockFootRayFastBlindHipEnvCfg):
+    """Blind default walker (``a2_blind_hip01_long``) on a terrain map (2026-12-11, midterm videos only)."""
+
+    terrain_world: TerrainWorldCfg = TerrainWorldCfg()
+
+    def __post_init__(self):
+        super().__post_init__()
+        apply_terrain(self, self.terrain_world, robust_commands=True)
+
+
+POLICIES = {"A2Robust": A2RobustTerrainEnvCfg, "A2Energy": A2EnergyTerrainEnvCfg, "A2Blind": A2BlindTerrainEnvCfg}
 
 
 def make_env_cfg(terrain: str, policy: str):

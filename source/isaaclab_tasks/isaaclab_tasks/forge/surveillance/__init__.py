@@ -8,6 +8,9 @@
 stronger terrain events), ``...-Faults`` / ``...-FaultsMild`` variants of both (motor faults and stuck feet
 injected; mild power losses only), and robust-only ``...-Hard-Stress<N>`` test tiers (``env_cfg.STRESS``).
 
+``IsaacContrib-Surveillance-<Type>-Unitree`` (one per terrain type, 18): the Unitree A2 blind student on the full map
+(all difficulty rows), for ``scripts/forge/surveillance/collect_falls.py``.
+
 Play-only: the runner configs are the trained tasks' own, so their checkpoints load unchanged. See ``REPORT.md``.
 """
 
@@ -58,6 +61,21 @@ for _terrain in (*TERRAINS, *LEGACY_TERRAINS, *EXTRA_TERRAINS):
                 "rsl_rl_cfg_entry_point": f"{AGENTS}:{RUNNERS['A2' + _policy]}",
             },
         )
+
+UNITREE_AGENT = "isaaclab_tasks.forge.velocity.a2_unitree.agents.rsl_rl_distillation_cfg:A2UnitreeDistillationRunnerCfg"
+"""Runner cfg of the Unitree A2 blind student, the checkpoints ``scripts/forge/surveillance/collect_falls.py`` loads."""
+
+# 2026-12-16: ``...-Unitree``: Unitree's blind A2 student on the full terrain map (all 5 difficulty rows)
+for _terrain in (*TERRAINS, *LEGACY_TERRAINS, *EXTRA_TERRAINS):
+    gym.register(
+        id=task_id(_terrain, "Unitree"),
+        entry_point="isaaclab.envs:ManagerBasedRLEnv",
+        disable_env_checker=True,
+        kwargs={
+            "env_cfg_entry_point": _env_cfg_entry_point(_terrain, "Unitree", False, ""),
+            "rsl_rl_cfg_entry_point": UNITREE_AGENT,
+        },
+    )
 
 for _terrain, _tiers in STRESS_TIERS.items():
     for _stress in range(1, _tiers + 1):

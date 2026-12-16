@@ -94,3 +94,36 @@ gym.register(
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:AnymalDRobustStockPrivilegedPPORunnerCfg",
     },
 )
+
+# 2026-12-01: blind teacher, the fast foot-ray task with the foot rays moved from the actor to the critic
+gym.register(
+    id="IsaacContrib-Velocity-AnymalDRobust-StockFootRay-Fast-Blind",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.stock_env_cfg:AnymalDRobustStockFootRayFastBlindEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:AnymalDBlindPPORunnerCfg",
+    },
+)
+
+# 2026-12-01: the blind task plus a pull towards the default joint pose (feet gathered fore-aft, low base)
+gym.register(
+    id="IsaacContrib-Velocity-AnymalDRobust-StockFootRay-Fast-Blind-Pose",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.stock_env_cfg:AnymalDRobustStockFootRayFastBlindPoseEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:AnymalDBlindPPORunnerCfg",
+    },
+)
+
+# 2026-12-02: the pose task plus 5 % standing robots and a stand-still pull at a zero command
+gym.register(
+    id="IsaacContrib-Velocity-AnymalDRobust-StockFootRay-Fast-Blind-Pose-Still",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.stock_env_cfg:AnymalDRobustStockFootRayFastBlindPoseStillEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:AnymalDBlindPPORunnerCfg",
+    },
+)

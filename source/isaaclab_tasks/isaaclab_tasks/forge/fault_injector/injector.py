@@ -62,6 +62,10 @@ class MotorFaultInjectorCfg:
     ramp_steps: int = 0
     """Linear ramp from ``h = 1`` to the fault's ``h`` over this many policy steps (0: immediate)."""
 
+    duration_s: tuple[float, float] | None = None
+    """Duration of the fault, uniform [s], after which the joint is healthy again (a temporary fault, e.g. a thermal
+    cut-off). None: permanent, and no extra random draw, so seeded schedules stay those of earlier datasets."""
+
     seed: int | None = None
     """Seed of the fault schedule; None uses the env seed."""
 
@@ -159,6 +163,8 @@ class MotorFaultInjector(ManagerTermBase):
         self.onset_step = torch.full((n,), -1, dtype=torch.long, device=self.device)
         self.severity = torch.ones(n, device=self.device)
         """The fault's final health ``h``."""
+        self.duration_steps = torch.full((n,), torch.iinfo(torch.long).max, dtype=torch.long, device=self.device)
+        """Policy steps from the onset until the joint is healthy again (``cfg.duration_s``); max: permanent."""
         self.observed_health = torch.ones(n, self.num_joints, device=self.device)
         """Health during the last physics step, in articulation order: the labels of the current observation."""
 
@@ -179,6 +185,10 @@ class MotorFaultInjector(ManagerTermBase):
         (lo, hi), (kt_lo, kt_hi) = cfg.power_loss_health, cfg.kt_loss_health
         h = torch.where(kind == 3, kt_lo + (kt_hi - kt_lo) * u, lo + (hi - lo) * u)
         self.severity[ids] = torch.where(kind == 1, 0.0, h)
+        if cfg.duration_s is not None:
+            # drawn last, so the draws above match those of a permanent-fault schedule with the same seed
+            lo, hi = cfg.duration_s
+            self.duration_steps[ids] = ((lo + (hi - lo) * rand()) / self._env.step_dt).round().long().clamp(min=1)
         self.actuator.health[ids] = 1.0
         self.actuator.current_health[ids] = 1.0
         self.observed_health[ids] = 1.0
@@ -187,7 +197,7 @@ class MotorFaultInjector(ManagerTermBase):
         self.observed_health[:, self.columns] = self.actuator.health
         # steps since onset as seen by the next observation
         since = env.episode_length_buf + 1 - self.onset_step
-        active = (self.fault_type > 0) & (since >= 0)
+        active = (self.fault_type > 0) & (since >= 0) & (since < self.duration_steps)
         ramp = 1.0 if cfg.ramp_steps <= 0 else ((since + 1).float() / cfg.ramp_steps).clamp(max=1.0)
         h = 1.0 - (1.0 - self.severity) * ramp
         health = torch.ones_like(self.actuator.health)

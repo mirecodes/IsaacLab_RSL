@@ -136,6 +136,22 @@ class AnymalDRobustStockPrivilegedPPORunnerCfg(AnymalDRobustStockPPORunnerCfg):
 
 
 @configclass
+class AnymalDBlindPPORunnerCfg(AnymalDRobustStockPrivilegedPPORunnerCfg):
+    """:class:`AnymalDRobustStockPrivilegedPPORunnerCfg` with the foot rays (``terrain``) fed to the critic only
+    (2026-12-01)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.experiment_name = "anymal_d_blind"
+        self.obs_groups = {"actor": ["policy", "privileged"], "critic": ["policy", "privileged", "terrain"]}
+        # crash guard (no effect on a healthy run): the recovery run long_anymal_d_v14 died at iteration ~12800 with
+        # a negative std; log-std clamped to [0.05, 1.5] as in A2RobustStockPPORunnerCfg
+        self.actor.distribution_cfg = RslRlMLPModelCfg.GaussianDistributionCfg(
+            init_std=1.0, std_type="log", std_range=(0.05, 1.5)
+        )
+
+
+@configclass
 class AnymalDRobustStockSmoothPPORunnerCfg(AnymalDRobustStockPPORunnerCfg):
     """The stock runner for fine-tuning a stock policy with the smoothness penalty (``--checkpoint``)."""
 

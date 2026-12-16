@@ -122,6 +122,11 @@ class FootStuckInjectorCfg:
     slide_length: float = 0.05
     """``calf_slide``: the foot also comes free once pulled out this far along the calf axis [m]."""
 
+    duration_s: tuple[float, float] | None = None
+    """Longest hold, uniform [s]: the foot is released this long after it stuck, if not pulled free before (a
+    temporary trap, e.g. loose gravel). None: held until pulled free, and no extra random draw, so seeded schedules
+    stay those of earlier datasets."""
+
     seed: int | None = None
     """Seed of the event schedule; None uses the env seed."""
 
@@ -210,6 +215,8 @@ class FootStuckInjector(ManagerTermBase):
         self.escape_step = torch.full((n,), -1, dtype=torch.long, device=self.device)
         """Episode step of the first observation after the escape."""
         self.hold = torch.zeros(n, dtype=torch.long, device=self.device)
+        self.release_steps = torch.full((n,), torch.iinfo(torch.long).max, dtype=torch.long, device=self.device)
+        """Policy steps after the stick until the foot is released (``cfg.duration_s``); max: held until pulled free."""
         self.anchor_pos = torch.zeros(n, 3, device=self.device)
         self.anchor_quat = torch.zeros(n, 4, device=self.device)
         self.axis = torch.zeros(n, 3, device=self.device)
@@ -249,6 +256,10 @@ class FootStuckInjector(ManagerTermBase):
         )
         lo, hi = c.escape_force
         self.escape_force[ids] = lo + (hi - lo) * rand()
+        if c.duration_s is not None:
+            # drawn last, so the draws above match those of a schedule without a duration limit
+            lo, hi = c.duration_s
+            self.release_steps[ids] = ((lo + (hi - lo) * rand()) / self._env.step_dt).round().long().clamp(min=1)
         self.state[ids] = WAITING
         self.stuck_step[ids] = -1
         self.escape_step[ids] = -1
@@ -342,7 +353,9 @@ class FootStuckInjector(ManagerTermBase):
         in_cone = (along >= self.cone_cos * magnitude) & (magnitude >= self.escape_force[ids])
         self.hold[ids] = torch.where(in_cone, self.hold[ids] + 1, 0)
         by_force = self.hold[ids] >= self.hold_steps
-        escaped = by_force | ((mode == 3) & (travel >= c.slide_length))
+        # released by time (cfg.duration_s): counted from the first observation that saw the anchor
+        timed_out = step[ids] + 1 - self.stuck_step[ids] >= self.release_steps[ids]
+        escaped = by_force | ((mode == 3) & (travel >= c.slide_length)) | timed_out
         out = ids[escaped]
         self.state[out] = ESCAPED
         self.escape_step[out] = step[out] + 1

@@ -5,7 +5,7 @@
 
 from isaaclab.utils import configclass
 
-from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg
+from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlOnPolicyRunnerCfg, RslRlPpoAlgorithmCfg, RslRlSymmetryCfg
 
 from isaaclab_tasks.core.velocity.config.anymal_d.agents.rsl_rl_ppo_cfg import AnymalDRoughPPORunnerCfg
 
@@ -144,3 +144,28 @@ class A2RobustStockPrivilegedPPORunnerCfg(A2RobustStockPPORunnerCfg):
     def __post_init__(self):
         super().__post_init__()
         self.obs_groups = {"actor": ["policy", "privileged"], "critic": ["policy", "privileged"]}
+
+
+@configclass
+class A2BlindPPORunnerCfg(A2RobustStockPrivilegedPPORunnerCfg):
+    """:class:`A2RobustStockPrivilegedPPORunnerCfg` with the foot rays (``terrain``) fed to the critic only
+    (2026-12-01)."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.experiment_name = "a2_blind"
+        self.obs_groups = {"actor": ["policy", "privileged"], "critic": ["policy", "privileged", "terrain"]}
+
+
+@configclass
+class A2BlindSymmetryPPORunnerCfg(A2BlindPPORunnerCfg):
+    """:class:`A2BlindPPORunnerCfg` plus left-right mirror data augmentation (2026-12-16): every PPO mini-batch is
+    doubled by its mirror image (:func:`~..mdp.symmetry.compute_symmetric_states`). Every other value is the parent's."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        from isaaclab_tasks.forge.velocity.a2_velocity.mdp.symmetry import compute_symmetric_states
+
+        self.algorithm.symmetry_cfg = RslRlSymmetryCfg(
+            use_data_augmentation=True, data_augmentation_func=compute_symmetric_states
+        )

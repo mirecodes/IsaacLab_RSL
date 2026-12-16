@@ -86,6 +86,13 @@ class TerrainCappedVelocityCommand(UniformVelocityCommand):
         low, high = self.cfg.ranges.lin_vel_x
         high = torch.minimum(cap, torch.full_like(cap, high))
         self.vel_command_b[ids, 0] = low + torch.rand_like(cap) * (high - low)
+        if self.cfg.rel_slow_envs > 0.0:
+            # slow walk: planar speed U(0, slow_speed_max) in a uniform direction (yaw command as drawn above)
+            slow = ids[torch.rand_like(cap) < self.cfg.rel_slow_envs]
+            speed = torch.rand(len(slow), device=self.device) * self.cfg.slow_speed_max
+            angle = torch.rand(len(slow), device=self.device) * 2.0 * torch.pi
+            self.vel_command_b[slow, 0] = speed * torch.cos(angle)
+            self.vel_command_b[slow, 1] = speed * torch.sin(angle)
 
 
 @configclass
@@ -102,6 +109,13 @@ class TerrainCappedVelocityCommandCfg(UniformVelocityCommandCfg):
 
     max_lin_vel_x_hard: float = 1.5
     """Forward-speed cap [m/s] on the hardest tiles."""
+
+    rel_slow_envs: float = 0.0
+    """Share of the resampled commands drawn as a slow walk instead (2026-12-16): a uniform box puts only ~4 % of the
+    planar commands below 0.3 m/s, where the default walker fell most. Standing robots stay ``rel_standing_envs``."""
+
+    slow_speed_max: float = 0.4
+    """Upper end [m/s] of the planar speed of a slow-walk command."""
 
     fast_fraction: float = 0.8
     """Commands at or above this share of ``lin_vel_x[1]`` count as fast for the speed curriculum."""

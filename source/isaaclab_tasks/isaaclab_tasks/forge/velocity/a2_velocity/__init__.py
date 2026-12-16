@@ -176,3 +176,80 @@ gym.register(
         "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:A2RobustStockPrivilegedPPORunnerCfg",
     },
 )
+
+# 2026-12-01: blind teacher, the fast foot-ray task with the foot rays moved from the actor to the critic
+gym.register(
+    id="IsaacContrib-Velocity-A2Study-RobustStock-FootRay-Fast-Blind",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.robust_stock_env_cfg:A2RobustStockFootRayFastBlindEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:A2BlindPPORunnerCfg",
+    },
+)
+
+# 2026-12-01: the blind task plus a hip-abduction pull at every speed (narrowing hind feet)
+gym.register(
+    id="IsaacContrib-Velocity-A2Study-RobustStock-FootRay-Fast-Blind-Hip",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.robust_stock_env_cfg:A2RobustStockFootRayFastBlindHipEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:A2BlindPPORunnerCfg",
+    },
+)
+
+# 2026-12-15: the default walker made to stand safely: tilt penalty at small commands, commands every 4-8 s, up to 2 m/s
+gym.register(
+    id="IsaacContrib-Velocity-A2Study-RobustStock-FootRay-Fast-Blind-Hip-Stand",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.robust_stock_env_cfg:A2RobustStockFootRayFastBlindHipStandEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:A2BlindPPORunnerCfg",
+    },
+)
+
+# 2026-12-15: the stand task with every penalty as a bounded exponential kernel w exp(-x / sigma)
+gym.register(
+    id="IsaacContrib-Velocity-A2Study-RobustStock-FootRay-Fast-Blind-Hip-Stand-Exp",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.robust_stock_env_cfg:A2RobustStockFootRayFastBlindHipStandExpEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:A2BlindPPORunnerCfg",
+    },
+)
+
+# 2026-12-16: -Stand-Exp with the tilt kernel at every command, 20 % slow-walk commands and two more critic inputs
+gym.register(
+    id="IsaacContrib-Velocity-A2Study-RobustStock-FootRay-Fast-Blind-Hip-Stand-Exp-Mix",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.robust_stock_env_cfg:A2RobustStockFootRayFastBlindHipStandExpMixEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:A2BlindPPORunnerCfg",
+    },
+)
+
+# 2026-12-16: the -Mix task with kernels on the posture terms only, regularisers unbounded again
+gym.register(
+    id="IsaacContrib-Velocity-A2Study-RobustStock-FootRay-Fast-Blind-Hip-Stand-Mix-Hybrid",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.robust_stock_env_cfg:A2RobustStockFootRayFastBlindHipStandMixHybridEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:A2BlindPPORunnerCfg",
+    },
+)
+
+# 2026-12-16: the -Mix task trained with left-right mirror data augmentation (same env, runner + symmetry)
+gym.register(
+    id="IsaacContrib-Velocity-A2Study-RobustStock-FootRay-Fast-Blind-Hip-Stand-Exp-Mix-Sym",
+    entry_point="isaaclab.envs:ManagerBasedRLEnv",
+    disable_env_checker=True,
+    kwargs={
+        "env_cfg_entry_point": f"{__name__}.robust_stock_env_cfg:A2RobustStockFootRayFastBlindHipStandExpMixEnvCfg",
+        "rsl_rl_cfg_entry_point": f"{agents.__name__}.rsl_rl_ppo_cfg:A2BlindSymmetryPPORunnerCfg",
+    },
+)

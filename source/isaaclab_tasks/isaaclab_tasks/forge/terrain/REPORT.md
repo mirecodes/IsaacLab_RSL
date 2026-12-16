@@ -124,6 +124,7 @@ bottom and 10 deg slopes.
 | event | `slip_slope` | `slope.py` | slip | the `rough_slope` pit with walls fixed at 15 deg (chosen here, 2.6 m deep), `GENTLE` hills on the rough columns; random slips |
 | event | `sand_field` | `sand.py` | sand | `GENTLE` hills as the hardpan; patchwork of patches: the tile is cut into an irregular grid (cells 1.2–4.5 m per column and row), 25–45 % of the cells hold a rectangle inset by 0.4 + U(0, 0.6) m per side; each patch flattened to its mean level `s` around the slab footprint, interior lowered by `sand_depth` keeping half the relief, 0.1 m ramp |
 | event | `crust_collapse` | `sand.py` | sand | `sand_field` with 40 % crust patches |
+| event | `sand_dunes` | `lattice.py` (`HillsCfg`) | rigid (soil) | `GENTLE` hills; the whole ground is granular soil: the feet and calves lose their rigid terrain contact and the calves (whose colliders include the nested foot sphere) get 3D-RFT forces (`mdp/soft_contact`, copied from LunarLeaper; `SoilCfg`), soil scaling `xi = 5.0e6 (5.15e5 / 5.0e6)^d` Pa/m by the difficulty `d` (0 to 1) of the tile under each foot. Foot contact sensors read zero here |
 
 **Legacy** (`legacy_terrains()`, `LEGACY_TERRAINS`): the Harsh World types out of the catalog, still registered and
 built (tests, surveillance tasks), unchanged.
@@ -358,6 +359,13 @@ touched the stairs and slopes at the platform edge within 1 s); dynamic rocks 15
 
 ## 6. Changelog
 
+- 2026-12-16: New type `sand_dunes`: whole-ground granular soil under 3D-RFT (Agarwal et al. 2023), copied unchanged
+  from LunarLeaper (`lunarleaper-isaaclab` `56c1e79`, `assets/soft_contact/` without the Chrono model) into
+  `mdp/soft_contact` (**Copied from**; lab-private code; one line changed: the MODEL_INIT hook gets the Newton
+  builder through `get_or_create_backend(NewtonBuilderCfg(...))`, as this Isaac Lab keeps it). `apply_terrain` swaps the robot to
+  `SoftContactArticulationCfg` on soil terrains; the terrain event sets the soil scaling per foot and calf. Check:
+  `scripts/forge/terrain/soil_check.py`, results in `results/reports/lunarleaper/20261216_rft_sand`. Reason: the
+  user's request (the spring-slab sand does not look like sinking in real sand).
 - 2026-11-09: `slip_field` moved here from `forge/surveillance`; new type `ice_field` (zone `ice`, checkerboard of icy
   cells, friction set by the difficulty); `slip_prob` 0.02 → 0.25. Local tests and a Mac CPU code-path smoke pass; the
   GPU run is `results/reports/surveillance/20261109_ice_field`. Reason: the user's request (event slips and ice as

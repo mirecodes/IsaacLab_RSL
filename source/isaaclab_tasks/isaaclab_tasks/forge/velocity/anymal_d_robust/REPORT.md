@@ -387,3 +387,16 @@ already has the first one (`action_rate_l2`, −0.01 on actions, i.e. −0.04 on
   base-grid points within 0.15 m of each foot's nearest grid point: 3 × 3 per foot, 36 values instead of 187. No
   rays are cast at the feet. Reason: the user chose Lee et al. 2020 as the base for distillation into a blind
   student, with Lee's terrain input of points within a radius of each foot.
+- 2026-12-01: `...-StockFootRay-Fast-Blind` (`AnymalDRobustStockFootRayFastBlindEnvCfg`, runner
+  `AnymalDBlindPPORunnerCfg`, experiment `anymal_d_blind`). The actor sees `policy` without the 36 foot rays plus
+  `privileged` (94 values); the critic also gets the rays as a noiseless `terrain` group (130 values). Log-std
+  clamped to [0.05, 1.5]. Reason: Weekly #8, no perceptive teacher for a blind student; the user asked for a blind
+  default locomotion policy first. Report: `results/reports/blind_locomotion/20261201_blind_baseline`.
+- 2026-12-01: `...-StockFootRay-Fast-Blind-Pose` (`AnymalDRobustStockFootRayFastBlindPoseEnvCfg`): the blind task
+  plus `joint_deviation_l1` on all 12 joints, weight −0.05. Reason: the perceptive fast run gathers its feet fore-aft,
+  narrows the hind feet and folds the LF knee backwards; the stock rewards have no posture term. First result
+  (iteration 3100): an even trot at 2.56 Hz on all feet, hind width held. Same report.
+- 2026-12-02: `...-StockFootRay-Fast-Blind-Pose-Still` (`AnymalDRobustStockFootRayFastBlindPoseStillEnvCfg`): the pose
+  task plus 5 % standing robots and `stand_still_joint_deviation_l1` (Isaac Lab core), weight −0.5. Reason: the
+  final pose run (iteration 9999) is the most natural blind gait but steps up to 5 times/s at a zero command; the
+  ANYmal D tasks never sampled a zero command. Same report.

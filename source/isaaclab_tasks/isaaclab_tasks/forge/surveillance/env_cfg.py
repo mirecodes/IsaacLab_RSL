@@ -13,15 +13,18 @@ Built on the terrain-map play tasks (``forge/terrain``), whose map, physics and 
 import math
 from collections.abc import Callable
 
+from isaaclab.envs import ManagerBasedRLEnvCfg
 from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.managers import ObservationTermCfg as ObsTerm
+from isaaclab.sensors import RayCasterCfg
 from isaaclab.utils import configclass
 
 from isaaclab_tasks.forge.fault_injector.foot_stuck import FootStuckInjectorCfg, add_foot_stuck
 from isaaclab_tasks.forge.fault_injector.injector import MotorFaultInjectorCfg, add_motor_faults
-from isaaclab_tasks.forge.terrain.env_cfg import A2EnergyTerrainEnvCfg, A2RobustTerrainEnvCfg
+from isaaclab_tasks.forge.terrain.env_cfg import A2EnergyTerrainEnvCfg, A2RobustTerrainEnvCfg, apply_terrain
 from isaaclab_tasks.forge.terrain.templates.sand import SandFieldCfg
 from isaaclab_tasks.forge.terrain.world_cfg import A2_NOMINAL_FOOT_LOAD, TerrainWorldCfg
+from isaaclab_tasks.forge.velocity.a2_unitree.env_cfg import A2UnitreeRoughStudentEnvCfg
 
 from . import mdp
 
@@ -30,6 +33,10 @@ LEVELS = 3
 """The first difficulty rows of the full map that are kept."""
 FULL_LEVELS = 5
 """Rows of the full terrain map (``TerrainWorldCfg.num_levels``), whose difficulties rows 1-3 keep."""
+FULL_TILES = 1  # the only size that ran on the 11 GB holders (2026-12-16 smoke: 2 and more ran out of memory)
+"""Tiles per row of the ``full`` maps (the other maps keep 5): with 5 x 5 tiles the collider is a 32-million-face
+mesh (19 million with 3 tiles) and Newton's model build ran out of GPU memory next to another run on an 11 GB card
+(2026-12-16)."""
 INCLINES = ("rough_stairs",)
 """One-direction inclines rising along +x: robots face up or down them and are not turned. (``rough_slope`` and
 ``slip_slope`` are pits since 2026-11-30: every heading climbs, so they spawn like the flat maps.)"""
@@ -157,19 +164,22 @@ def apply_stress(world: TerrainWorldCfg, level: int) -> None:
         setattr(target, name, values[level - 1])
 
 
-def deploy_world(terrain: str, hard: bool = False, stress: int = 0) -> TerrainWorldCfg:
+def deploy_world(terrain: str, hard: bool = False, stress: int = 0, full: bool = False) -> TerrainWorldCfg:
     """The terrain map of ``terrain`` (including :func:`extra_templates`) cut to its first ``LEVELS`` rows, at the
     full map's difficulties; ``hard``: its last ``LEVELS`` rows and the stronger events of :func:`apply_hard`;
-    ``stress``: then that tier of :data:`STRESS`."""
-    world = TerrainWorldCfg(num_levels=LEVELS, meta_path="")
+    ``stress``: then that tier of :data:`STRESS`; ``full``: all ``FULL_LEVELS`` rows, uncut."""
+    world = TerrainWorldCfg(num_levels=FULL_LEVELS if full else LEVELS, meta_path="")
+    if full:
+        world.tiles_per_level = FULL_TILES
     world.terrains.update(extra_templates())
     world.terrain = terrain
     template = world.terrains[terrain]
     lo, hi = template.difficulty_range or world.difficulty_range
     # row i of the full map: d_i = lo + (hi - lo) i / (FULL_LEVELS - 1); keep i < LEVELS (hard: i >= FULL - LEVELS)
     first = FULL_LEVELS - LEVELS if hard else 0
-    template.difficulty_range = (lo + (hi - lo) * first / (FULL_LEVELS - 1),
-                                 lo + (hi - lo) * (first + LEVELS - 1) / (FULL_LEVELS - 1))  # fmt: skip
+    if not full:
+        template.difficulty_range = (lo + (hi - lo) * first / (FULL_LEVELS - 1),
+                                     lo + (hi - lo) * (first + LEVELS - 1) / (FULL_LEVELS - 1))  # fmt: skip
     if terrain == "mixed_field":
         world.slip.ice_frac, world.slip.slip_prob = MIXED_ICE, 0.0
     if hard:
@@ -257,7 +267,61 @@ class A2EnergyDeployEnvCfg(A2EnergyTerrainEnvCfg):
         apply_deploy(self)
 
 
-POLICIES = {"Robust": A2RobustDeployEnvCfg, "Energy": A2EnergyDeployEnvCfg}
+FOOT_RAY_RADIUS = 0.1 * (0.275 + 0.275) / (0.285 + 0.349)
+"""Radius [m] of the 8 outer rays of the recorded foot scan: Lee et al. 2020's 10 cm scaled to A2's legs
+(``A2_SCALE`` of ``forge/velocity/a2_velocity``), as in the A2 foot-ray tasks the survey data came from."""
+
+
+@configclass
+class A2UnitreeDeployEnvCfg(A2UnitreeRoughStudentEnvCfg):
+    """Unitree's blind A2 student (``IsaacContrib-Velocity-A2Unitree-Rough-Student``) on the full terrain map.
+
+    Only the terrain is swapped (:func:`~isaaclab_tasks.forge.terrain.env_cfg.apply_terrain`, which also drops the
+    startup foot-friction randomization: the terrain event owns the foot friction). Robot, actuators, observations,
+    actions, commands and the training's velocity kick (``push_robot``, now :class:`mdp.push_kick`) stay. The
+    terminations are left to ``collect_falls.py``, which decides what a fall is. Added: a 9-ray foot scan
+    (``foot_ray_<leg>``; ray 0 under the foot) that no policy group reads, because Unitree's own foot scanner has
+    6 ring rays and no centre ray.
+    """
+
+    terrain_world: TerrainWorldCfg = TerrainWorldCfg()
+    event_trigger: Callable | None = None
+    """As :attr:`A2RobustDeployEnvCfg.event_trigger`."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        push = self.events.push_robot
+        apply_terrain(self, self.terrain_world, robust_commands=False)
+        push.func = mdp.push_kick
+        self.events.push_robot = push
+        self.event_trigger = TRIGGERS.get(self.terrain_world.terrain, mdp.random_walk)
+        for leg in ("FL", "FR", "RL", "RR"):
+            unitree = getattr(self.scene, f"foot_scanner_{leg}")
+            setattr(
+                self.scene,
+                f"foot_ray_{leg}",
+                RayCasterCfg(
+                    prim_path=unitree.prim_path,
+                    offset=RayCasterCfg.OffsetCfg(pos=(0.0, 0.0, 0.5)),
+                    ray_alignment="yaw",
+                    pattern_cfg=mdp.ConcentricCirclesPatternCfg(radii=(0.0, FOOT_RAY_RADIUS), num_points=(1, 8)),
+                    max_distance=2.0,
+                    mesh_prim_paths=["/World/ground"],
+                    global_world_only=True,
+                    update_period=unitree.update_period,
+                ),
+            )
+
+    def play_mode(self):
+        # not the Unitree play mode: it cuts the map to 5 x 5 tiles and removes the pushes and the curriculum. Only the
+        # shared play defaults (no observation noise, at most 50 robots; ``--num_envs`` overrides them).
+        ManagerBasedRLEnvCfg.play_mode(self)
+
+
+POLICIES = {"Robust": A2RobustDeployEnvCfg, "Energy": A2EnergyDeployEnvCfg, "Unitree": A2UnitreeDeployEnvCfg}
+FULL_MAP_POLICIES = ("Unitree",)
+"""Policies whose tasks keep every difficulty row of the terrain map (``deploy_world(full=True)``) and have no
+``-Hard`` / ``-Faults`` variants."""
 
 FAULT_ONSET_S = (3.0, 12.0)
 """Onset range of the injected faults [s after the reset]: at least half a 5 s trigger window of history before it
@@ -305,7 +369,7 @@ def apply_faults(env_cfg, mild: bool = False) -> None:
 def make_env_cfg(terrain: str, policy: str, hard: bool = False, faults: str = "", stress: int = 0):
     """The env cfg of ``IsaacContrib-Surveillance-<terrain>-<policy>`` (``hard``: ``...-Hard``, ``faults``:
     ``"Faults"`` or ``"FaultsMild"`` for ``...-Faults`` / ``...-FaultsMild``, ``stress``: ``...-Stress<N>``)."""
-    env_cfg = POLICIES[policy](terrain_world=deploy_world(terrain, hard, stress))
+    env_cfg = POLICIES[policy](terrain_world=deploy_world(terrain, hard, stress, full=policy in FULL_MAP_POLICIES))
     if faults:
         apply_faults(env_cfg, mild=faults == "FaultsMild")
     return env_cfg

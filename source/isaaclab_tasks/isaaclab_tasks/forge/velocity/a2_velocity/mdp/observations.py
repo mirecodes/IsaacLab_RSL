@@ -169,6 +169,13 @@ def air_time(env: ManagerBasedEnv, sensor_cfg: SceneEntityCfg) -> torch.Tensor:
     return sensor.data.current_air_time.torch[:, sensor_cfg.body_ids]
 
 
+def time_since_touchdown(env: ManagerBasedEnv, sensor_cfg: SceneEntityCfg, max_time: float = 3.0) -> torch.Tensor:
+    """Time [s] each selected body has been in contact since its last touch-down (0 in the air), cut at ``max_time``.
+    Critic input (2026-12-16, after the LunarLeaper task's ``time_since_touchdown``)."""
+    sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    return sensor.data.current_contact_time.torch[:, sensor_cfg.body_ids].clamp(max=max_time)
+
+
 def planar_base_velocity(env: ManagerBasedEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
     """Base forward and lateral velocity [m/s] and yaw rate [rad/s] in the base frame."""
     asset: Articulation = env.scene[asset_cfg.name]

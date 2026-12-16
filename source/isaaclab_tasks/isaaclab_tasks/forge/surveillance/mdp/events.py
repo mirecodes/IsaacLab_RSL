@@ -3,7 +3,7 @@
 #
 # SPDX-License-Identifier: BSD-3-Clause
 
-"""Root reset facing up or down an incline."""
+"""Root reset facing up or down an incline, and the recorded velocity kick of the Unitree student task."""
 
 from __future__ import annotations
 
@@ -12,7 +12,8 @@ import math
 import torch
 
 import isaaclab.utils.math as math_utils
-from isaaclab.managers import SceneEntityCfg
+from isaaclab.envs.mdp import push_by_setting_velocity
+from isaaclab.managers import EventTermCfg, ManagerTermBase, SceneEntityCfg
 
 
 def reset_root_up_or_down(
@@ -43,3 +44,22 @@ def reset_root_up_or_down(
     velocities = default_root_vel + rand_samples
     asset.write_root_pose_to_sim_index(root_pose=torch.cat([positions, orientations], dim=-1), env_ids=env_ids)
     asset.write_root_velocity_to_sim_index(root_velocity=velocities, env_ids=env_ids)
+
+
+class push_kick(ManagerTermBase):
+    """``isaaclab.envs.mdp.push_by_setting_velocity`` that remembers which robots it kicked.
+
+    The kick is an impulse: the root velocity is set once, at the end of the policy step in which the interval fires.
+    :attr:`fired` marks those robots; ``collect_falls.py`` reads it after every step and clears it (``push_active``).
+    """
+
+    def __init__(self, cfg: EventTermCfg, env):
+        super().__init__(cfg, env)
+        self.fired = torch.zeros(env.num_envs, dtype=torch.bool, device=env.device)
+
+    def reset(self, env_ids=None) -> None:
+        pass
+
+    def __call__(self, env, env_ids, velocity_range, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")):
+        push_by_setting_velocity(env, env_ids, velocity_range, asset_cfg)
+        self.fired[env_ids] = True

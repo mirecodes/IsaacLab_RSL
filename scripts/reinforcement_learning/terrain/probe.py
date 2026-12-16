@@ -12,6 +12,8 @@
     python scripts/reinforcement_learning/terrain/probe.py slip --checkpoint <robust model.pt>  # T3
     python scripts/reinforcement_learning/terrain/probe.py smoke --terrain <type> --checkpoint <model.pt>  # T4, T6
     python scripts/reinforcement_learning/terrain/probe.py view [<out dir>] --terrain <type> [--checkpoint <model.pt>]
+    python scripts/reinforcement_learning/terrain/probe.py film [<out dir>] --terrain <type> --num_levels 3 \\
+        --task IsaacContrib-Terrain-<Type>-A2Blind --checkpoint <model.pt>   # tracked video per difficulty row
 
 Each probe builds the map of one terrain type (``--terrain``, a default per probe) on the matching
 ``IsaacContrib-Terrain-<Type>-A2Robust`` task (``--task`` picks another). ``sand``, ``collapse``, and ``rocks`` need
@@ -36,7 +38,8 @@ import torch  # noqa: E402
 
 RESULTS: list[tuple[str, bool]] = []
 DEFAULT_TERRAIN = {"ground": "rough_slope", "sand": "sand_field", "collapse": "crust_collapse", "rocks": "gravel_field",
-                   "slip": "slip_slope", "smoke": "rough_field", "view": "rough_field"}  # fmt: skip
+                   "slip": "slip_slope", "smoke": "rough_field", "view": "rough_field",
+                   "film": "crust_collapse"}  # fmt: skip
 EVENT = "terrain"
 
 
@@ -61,6 +64,12 @@ def parse():
     parser.add_argument("--tiles_per_level", type=int, default=None)
     parser.add_argument("--tile_size", type=float, default=None)
     parser.add_argument("--horizontal_scale", type=float, default=None)
+    parser.add_argument("--vx", type=float, default=0.7, help="film: forward velocity command [m/s].")
+    parser.add_argument("--film_env", type=int, default=0, help="film: the one robot drawn and filmed.")
+    parser.add_argument("--fit", type=float, default=4.0, help="film: frame height in robot heights.")
+    parser.add_argument("--robot_h", type=float, default=0.7, help="film: robot size on screen [m] (A2).")
+    parser.add_argument("--view", type=float, nargs=3, default=(-0.3, -1.0, 0.8), help="film: camera direction "
+                        "from the robot in its heading frame (x forward, y left, z up).")  # fmt: skip
     args, argv = parser.parse_known_args()
     args.terrain = args.terrain or DEFAULT_TERRAIN[args.probe]
     from isaaclab_rl.entrypoints.backends.play_rsl_rl import _parse_args
@@ -100,7 +109,7 @@ def make_env(args_cli, cfg, configure=None):
     from isaaclab_tasks.utils import resolve_task_config
 
     env_cfg, agent_cfg = resolve_task_config(args_cli.task, args_cli.agent, play_mode=False)
-    apply_terrain(env_cfg, cfg, robust_commands="Robust" in args_cli.task)
+    apply_terrain(env_cfg, cfg, robust_commands="Energy" not in args_cli.task)
     apply_env_overrides(args_cli, env_cfg)
     if args_cli.device is not None:
         # launch_simulation applies --device to the cfg it was given; this is a fresh one
@@ -596,6 +605,137 @@ def probe_view(args, args_cli):
     env.close()
 
 
+def _label_drawer():
+    """A function that writes one line of text at the top left of a frame."""
+    from PIL import Image, ImageDraw, ImageFont
+
+    try:
+        font = ImageFont.load_default(size=32)
+    except TypeError:  # Pillow < 10.1
+        font = ImageFont.load_default()
+
+    def draw(frame, text):
+        img = Image.fromarray(frame)
+        d = ImageDraw.Draw(img)
+        d.rectangle((12, 12, 24 + int(d.textlength(text, font=font)), 58), fill=(0, 0, 0))
+        d.text((18, 18), text, fill=(255, 220, 120), font=font)
+        return np.asarray(img)
+
+    return draw
+
+
+def probe_film(args, args_cli):
+    """Film robot ``--film_env`` (``--num_levels`` difficulty rows, one tile each, ``--robots_per_tile``) from a camera
+    that follows it from the side and above, as ``scripts/forge/state_est/render_survey.py --tracked``:
+    ``<out>/<terrain>_L<row>_r<env>.mp4``, and a CSV with the terrain event and base height of every robot per policy
+    step (``event``: collapse under a foot, a foot in sand, a foot loaded on a stone). Fixed forward command ``--vx``,
+    no terminations, so a fallen robot stays in view. The 10 s around an event are cut afterwards.
+
+    One robot per run, drawn alone (2026-12-11): filming several robots per step in one viewer put most clips on the
+    wrong spot (stale views after camera jumps, robots drawn off their pose). A run with the same world and seed
+    films another robot."""
+    import imageio_ffmpeg
+
+    from isaaclab.envs.utils.video_recorder_cfg import CAPTURE_VISUALIZER_TYPES
+
+    from isaaclab_tasks.forge.surveillance.mdp import triggers
+
+    cfg = world(args, tiles_per_level=1, robots_per_tile=1)  # --robots_per_tile overrides
+    seconds = args.seconds or 20.0
+    cfg.episode_length_s = seconds + 5.0
+
+    def configure(env_cfg):
+        env_cfg.sim.visualizer_cfgs = args.launch_cfg.sim.visualizer_cfgs  # only --film_env drawn, see main()
+        env_cfg.episode_length_s = cfg.episode_length_s
+        cmd = env_cfg.commands.base_velocity
+        cmd.ranges.lin_vel_x, cmd.ranges.lin_vel_y, cmd.ranges.ang_vel_z = (args.vx, args.vx), (0.0, 0.0), (0.0, 0.0)
+        cmd.resampling_time_range = (1.0e6, 1.0e6)
+        cmd.rel_standing_envs = 0.0
+        if hasattr(cmd, "max_lin_vel_x_easy"):  # the lattice tasks' speed curriculum command; no curriculum here
+            from isaaclab.envs.mdp import UniformVelocityCommand
+
+            cmd.class_type = UniformVelocityCommand
+        for command in vars(env_cfg.commands).values():
+            if hasattr(command, "debug_vis"):
+                command.debug_vis = False
+        for name in list(vars(env_cfg.terminations)):
+            if name != "time_out":
+                setattr(env_cfg.terminations, name, None)
+
+    env, agent_cfg = make_env(args_cli, cfg, configure)
+    wrapped, policy = load_policy(env, agent_cfg, args_cli)
+    env = env.unwrapped
+    event = {"crust_collapse": triggers.crust_collapse, "sand_field": triggers.sand_sink,
+             "gravel_field": triggers.stone_step}.get(args.terrain, lambda e: torch.zeros(e.num_envs, dtype=torch.bool))  # fmt: skip
+    viz = next(v for v in env.sim.visualizers if v.cfg.backend.visualizer_type in CAPTURE_VISUALIZER_TYPES)
+    # colours: the viewer draws the model's shape colours (light blue ground, white slabs by default); ground
+    # grey-brown, sand slabs sand, intact crust slabs dark brown, so the patches read as sand and crust
+    term = term_of(env)
+    model = viz.backend.model
+    colors = model.shape_color.numpy()
+    colors[model.shape_body.numpy() < 0] = (0.42, 0.40, 0.37)
+    slabs, crust = term.slab_shape.numpy(), term.crust[:-1].cpu().numpy()
+    colors[slabs[~crust]] = (0.80, 0.70, 0.48)
+    colors[slabs[crust]] = (0.50, 0.38, 0.24)
+    model.shape_color.assign(colors)
+    viz._viewer.set_model(model)
+    viz._viewer.set_visible_worlds([args.film_env])
+    label = {"crust_collapse": "crust collapsed under a foot", "sand_field": "foot in soft sand",
+             "gravel_field": "foot on a loose stone"}.get(args.terrain, "")  # fmt: skip
+    draw = _label_drawer()
+    last_event = -1e9
+    width, height = np.asarray(viz.render_rgb_array()).shape[1::-1]
+    half_h = np.tan(np.radians(viz._viewer.camera.fov) / 2.0)  # fov is vertical
+    dist = args.fit * args.robot_h / (2.0 * half_h)
+    out = os.path.abspath(args.out or f"logs/terrain/film/{args.terrain}")
+    os.makedirs(out, exist_ok=True)
+    robot, dt = env.scene["robot"], env.step_dt
+    levels = env.scene.terrain.terrain_levels.cpu().tolist()
+    obs = wrapped.get_observations()
+    i, cam, rows = args.film_env, None, []
+    writer = imageio_ffmpeg.write_frames(os.path.join(out, f"{args.terrain}_L{levels[i]}_r{i}.mp4"), (width, height),
+                                         fps=round(1.0 / dt), quality=8)  # fmt: skip
+    writer.send(None)
+    with torch.inference_mode():
+        for k in range(round(seconds / dt)):
+            obs, _, dones, _ = wrapped.step(policy(obs))
+            policy.reset(dones)
+            pos = robot.data.root_link_pos_w.torch.cpu().numpy()
+            fired = event(env).cpu().tolist()
+            ground = env.scene.terrain.terrain_map.height(robot.data.root_link_pos_w.torch[:, :2])
+            above = (robot.data.root_link_pos_w.torch[:, 2] - ground).cpu().tolist()  # base above the ground [m]
+            rows.append(f"{(k + 1) * dt:.2f}," + ",".join(str(int(f)) for f in fired) + "," +
+                        ",".join(f"{z:.3f}" for z in above))  # fmt: skip
+            if cam is None:  # camera direction fixed, in the robot's heading after the first step
+                yaw = float(robot.data.heading_w.torch[i])
+                fwd, left = np.array([np.cos(yaw), np.sin(yaw), 0.0]), np.array([-np.sin(yaw), np.cos(yaw), 0.0])
+                view = -(args.view[0] * fwd + args.view[1] * left + np.array([0.0, 0.0, args.view[2]]))
+                view /= np.linalg.norm(view)  # camera -> robot
+                right = np.cross(view, [0.0, 0.0, 1.0])
+                right /= np.linalg.norm(right)
+                shift, cam = right * dist * half_h * (width / height) / 2.0, pos[i]
+            cam = cam + (pos[i] - cam) * dt / 0.3  # 0.3 s low-pass, the base's bouncing stays visible
+            look = cam - shift  # the robot at the centre of the right half
+            env.sim.set_camera_view(tuple((look - dist * view).tolist()), tuple(look.tolist()))
+            env.sim.render()
+            frame = np.ascontiguousarray(np.asarray(viz.render_rgb_array())[..., :3])
+            t = (k + 1) * dt
+            if fired[i]:
+                last_event = t
+            text = f"{args.terrain}  difficulty row {levels[i]}"
+            if t - last_event < 1.5:  # the label stays 1.5 s after the last event step
+                text += f"   {label}"
+            writer.send(draw(frame, text))
+    writer.close()
+    with open(os.path.join(out, f"{args.terrain}_events.csv"), "w") as f:
+        names = [f"L{lv}_r{i}" for i, lv in enumerate(levels)]
+        f.write("t," + ",".join(f"event_{n}" for n in names) + "," + ",".join(f"z_{n}" for n in names) + "\n")
+        f.write("\n".join(rows) + "\n")
+    first = [next((r.split(",")[0] for r in rows if r.split(",")[i + 1] == "1"), "none") for i in range(len(levels))]
+    print(f"[film] {args.terrain}: levels {levels}, first event at {first} s -> {out}", flush=True)
+    env.close()
+
+
 def main():
     args, args_cli = parse()
     from isaaclab.app import launch_simulation
@@ -603,12 +743,16 @@ def main():
     from isaaclab_tasks.utils import resolve_task_config
 
     env_cfg, _ = resolve_task_config(args_cli.task, args_cli.agent, play_mode=False)
-    if args.probe == "view":
+    if args.probe in ("view", "film"):
         from isaaclab_rl.entrypoints.common import pre_launch_video_config
 
         # a capture-capable visualizer (headless Newton GL unless --viz picks one), as in fault_analysis/render.py
         args_cli.video = args_cli.video or "viz"
         pre_launch_video_config(env_cfg, args_cli)
+        if args.probe == "film":  # the lattice tasks draw env 0 only; draw the filmed robot alone
+            vcs = env_cfg.sim.visualizer_cfgs
+            for viz_cfg in vcs if isinstance(vcs, list) else [vcs]:
+                viz_cfg.visible_env_indices = [args.film_env]
         args.launch_cfg = env_cfg
     with launch_simulation(env_cfg, args_cli):
         globals()[f"probe_{args.probe}"](args, args_cli)

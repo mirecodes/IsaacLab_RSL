@@ -62,6 +62,10 @@ class terrain_step(ManagerTermBase):
         asset_cfg: SceneEntityCfg = cfg.params["asset_cfg"]
         self.robot: Articulation = env.scene[asset_cfg.name]
         self.foot_ids = asset_cfg.body_ids
+        if world.is_soil:
+            # the soil body of each foot: its calf, whose colliders include the foot sphere (``SoilCfg.bodies``)
+            names = [self.robot.body_names[i] for i in self.foot_ids]
+            self._soil_ids = self.robot.find_bodies([n.replace("_foot", "_calf") for n in names], preserve_order=True)[0]
         sensor_cfg: SceneEntityCfg = cfg.params["sensor_cfg"]
         self.contact = env.scene[sensor_cfg.name]
         self.contact_foot_ids = sensor_cfg.body_ids
@@ -204,11 +208,21 @@ class terrain_step(ManagerTermBase):
             self._collapse(env, patch, self.contact.data.net_forces_w.torch[:, self.contact_foot_ids, 2].abs())
             vel = self.robot.data.body_com_lin_vel_w.torch[:, self.foot_ids]
             self._sand(self.map.lookup(pos[..., :2])[1], patch, surface, pos, vel)
+        if self.world.is_soil:
+            self._soil(pos)
         if self.rocks is not None:
             now = env.common_step_counter * env.step_dt
             if now - self._last_recycle >= self.world.rocks.recycle_interval:
                 self._last_recycle = now
                 self.recycle_rocks()
+
+    # -- soil
+
+    def _soil(self, pos: torch.Tensor) -> None:
+        """3D-RFT soil scaling of each foot's calf from the tile under the foot, ``xi = xi_0 (xi_1 / xi_0)^d``
+        (log-linear in the difficulty ``d``; 0 off the tile grid). Read by the next physics steps."""
+        lo, hi = self.world.soil.xi
+        self.robot.soil_scaling_factor[:, self._soil_ids] = lo * (hi / lo) ** self.map.lookup(pos[..., :2])[1]
 
     # -- slip
 

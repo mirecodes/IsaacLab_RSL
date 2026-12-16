@@ -180,6 +180,14 @@ def main() -> None:
         help="With --twin --twin_same (motor / stuck): also sync the twin until the fault, so the pair's gap after"
         " the fault is the simulator's own divergence (control for the fault-free twins).",
     )
+    parser.add_argument(
+        "--film",
+        type=float,
+        default=0.0,
+        help="With --twin --twin_same: film the first --film_pairs pairs (lead and twin in one frame, their gap "
+        "written on it) for this many seconds of the first round, then stop (<out>/twin_pair<i>.mp4).",
+    )
+    parser.add_argument("--film_pairs", type=int, default=4, help="Pairs to film with --film.")
     parser.add_argument("--replay", default=None, help="Film sequences of this sequences.npz instead (same --case).")
     parser.add_argument("--replay_ids", type=int, nargs="*", default=(), help="Sequence indices to film.")
     parser.add_argument("--eye", type=float, nargs=3, default=(-2.5, -2.5, 1.5), help="Replay camera offset [m].")
@@ -240,7 +248,15 @@ def main() -> None:
         env_cfg.sim.visualizer_cfgs.visible_env_indices = None
         args_cli.video = "viz"
         pre_launch_video_config(env_cfg, args_cli)
-    elif args.case == "motor":
+    elif args.film:
+        assert args.twin and args.twin_same, "--film needs --twin --twin_same"
+        half_n = args_cli.num_envs // 2
+        env_cfg.sim.visualizer_cfgs.visible_env_indices = [
+            e for p in range(args.film_pairs) for e in (p, half_n + p)
+        ]
+        args_cli.video = "viz"
+        pre_launch_video_config(env_cfg, args_cli)
+    if args.case == "motor" and not args.replay:
         add_motor_faults(
             env_cfg,
             MotorFaultInjectorCfg(
@@ -248,11 +264,11 @@ def main() -> None:
             ),
             actuator="legs",
         )
-    elif args.case == "stuck":
+    elif args.case == "stuck" and not args.replay:
         add_foot_stuck(env_cfg, FootStuckInjectorCfg(p_stuck=1.0, feet=FEET, calves=SHANKS, onset_time_s=onset))
 
     with launch_simulation(env_cfg, args_cli):
-        if args.replay:
+        if args.replay or args.film:
             env_cfg.video_recorders = []  # frames are captured here
         agent_cfg = cli_args.update_rsl_rl_cfg(agent_cfg, args_cli)
         apply_env_overrides(args_cli, env_cfg)
@@ -434,6 +450,7 @@ def collect(args, env, policy, tiles, lattices, types, resume_path) -> None:  # 
             # terrain twin: its first height scan is its partner's (one step, while both drop at the reset)
             for key in obs.keys():
                 obs[key][m:] = obs[key][:m]
+        film = _Film(args, base, m) if args.film else None
         with torch.inference_mode():
             for k in range(num_steps):
                 if sync:
@@ -497,6 +514,13 @@ def collect(args, env, policy, tiles, lattices, types, resume_path) -> None:  # 
                 new = (fail_step < 0) & (fall | stall)
                 fail_step[new] = k
                 fail_kind[new] = torch.where(fall[new], 1, 2)
+                if film is not None and k < round(args.film / dt):
+                    film.frame(k, _t(d.root_pos_w), fail_step, fail_kind)
+
+        if film is not None:
+            film.close()
+            print(f"filmed {args.film_pairs} pairs, {args.film:g} s", flush=True)
+            break
 
         if args.twin:
             for i, t in enumerate(gap_times):
@@ -602,6 +626,64 @@ def collect(args, env, policy, tiles, lattices, types, resume_path) -> None:  # 
             flush=True,
         )
         save(args, kept, fields, tiles, lattices, types, stats, resume_path, dt, pre, robot.joint_names)
+
+
+class _Film:
+    """Live frames of the first pairs: camera on the pair's midpoint, gap and failures written on the frame."""
+
+    def __init__(self, args, base, m: int):
+        import imageio_ffmpeg  # noqa: PLC0415
+        from PIL import ImageFont  # noqa: PLC0415
+
+        from isaaclab.envs.utils.video_recorder_cfg import CAPTURE_VISUALIZER_TYPES  # noqa: PLC0415
+
+        self.args, self.base, self.m = args, base, m
+        self.viz = next(
+            v for v in base.sim.visualizers if v.cfg.backend.visualizer_type in CAPTURE_VISUALIZER_TYPES
+        )
+        self.font = ImageFont.load_default(size=28)
+        self.eye = torch.tensor(args.eye, device=base.device)
+        self.fps = round(1.0 / base.step_dt)
+        self.new_writer = lambda path, size: imageio_ffmpeg.write_frames(path, size, fps=self.fps)
+        self.writers: list = [None] * args.film_pairs
+
+    def frame(self, k, pos, fail_step, fail_kind) -> None:
+        from PIL import Image, ImageDraw  # noqa: PLC0415
+
+        dt = self.base.step_dt
+        kinds = {1: "fell", 2: "stalled"}
+        for p in range(self.args.film_pairs):
+            lead, twin = p, p + self.m
+            mid = 0.5 * (pos[lead] + pos[twin])
+            self.base.sim.set_camera_view(tuple((mid + self.eye).tolist()), tuple(mid.tolist()))
+            self.base.sim.render()
+            img = Image.fromarray(np.ascontiguousarray(np.asarray(self.viz.render_rgb_array())[..., :3]))
+            gap = float((pos[lead, :2] - pos[twin, :2]).norm()) * 100.0
+
+            def state(e):
+                f = int(fail_step[e])
+                return f"{kinds[int(fail_kind[e])]} at {(f + 1) * dt:.1f} s" if f >= 0 else "walking"
+
+            lines = [
+                f"pair {p}   noise {self.args.twin_noise:g}   t {(k + 1) * dt:4.1f} s",
+                f"gap between the twins {gap:6.1f} cm",
+                f"lead: {state(lead)}   twin: {state(twin)}",
+            ]
+            draw = ImageDraw.Draw(img)
+            draw.rectangle((12, 12, 900, 20 + 36 * len(lines)), fill=(0, 0, 0))
+            for i, text in enumerate(lines):
+                draw.text((24, 18 + 36 * i), text, fill=(230, 230, 230), font=self.font)
+            frame = np.asarray(img)
+            if self.writers[p] is None:
+                path = os.path.join(self.args.out, f"twin_pair{p}.mp4")
+                self.writers[p] = self.new_writer(path, (frame.shape[1], frame.shape[0]))
+                self.writers[p].send(None)
+            self.writers[p].send(np.ascontiguousarray(frame))
+
+    def close(self) -> None:
+        for w in self.writers:
+            if w is not None:
+                w.close()
 
 
 def replay(args, base) -> None:

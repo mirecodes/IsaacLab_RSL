@@ -25,6 +25,7 @@ TERRAINS = (
     "slip_slope",
     "sand_field",
     "crust_collapse",
+    "sand_dunes",
 )
 """Terrain types: the keys of ``world_cfg.default_terrains``, listed here so that registration imports nothing."""
 
@@ -32,7 +33,11 @@ LEGACY_TERRAINS = ("pit_field", "stub_field", "rough_stairs", "gravel_field")
 """Harsh World types out of the catalog but still registered: the keys of ``world_cfg.legacy_terrains``."""
 
 AGENTS = "isaaclab_tasks.forge.velocity.a2_velocity.agents.rsl_rl_ppo_cfg"
-RUNNERS = {"A2Robust": "A2RobustTeacherPPORunnerCfg", "A2Energy": "A2EnergyTeacherRoughPPORunnerCfg"}
+RUNNERS = {
+    "A2Robust": "A2RobustTeacherPPORunnerCfg",
+    "A2Energy": "A2EnergyTeacherRoughPPORunnerCfg",
+    "A2Blind": "A2BlindPPORunnerCfg",  # 2026-12-11: the blind default walker, for the midterm videos only
+}
 
 
 def task_id(terrain: str, policy: str) -> str:

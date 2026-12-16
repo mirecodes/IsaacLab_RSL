@@ -440,3 +440,211 @@ class A2RobustStockFootRayFastPrivilegedEnvCfg(A2RobustStockFootRayPrivilegedEnv
                 "threshold": 0.7,
             },
         )
+
+
+@configclass
+class TerrainCriticObsCfg(ObsGroup):
+    """The foot rays of :class:`A2RobustStockFootRayPrivilegedEnvCfg` for the critic only (noiseless)."""
+
+    foot_heights = ObsTerm(func=task_mdp.foot_height_scan, params={"sensor_names": FOOT_SCANNERS}, clip=(-1.0, 1.0))
+
+    def __post_init__(self):
+        self.enable_corruption = False
+        self.concatenate_terms = True
+
+
+@configclass
+class BlindObservationsCfg(PrivilegedObservationsCfg):
+    """:class:`PrivilegedObservationsCfg` plus the critic-only ``terrain`` group."""
+
+    terrain: TerrainCriticObsCfg = TerrainCriticObsCfg()
+
+
+@configclass
+class A2RobustStockFootRayFastBlindEnvCfg(A2RobustStockFootRayFastPrivilegedEnvCfg):
+    """:class:`A2RobustStockFootRayFastPrivilegedEnvCfg` with the foot rays taken out of the actor (2026-12-01).
+
+    Asked by the user on 2026-12-01 after Weekly #8 (supervisors: no perceptive teacher for a blind student). The
+    actor keeps ``policy`` (proprioception, base velocity, command) and ``privileged``; the 36 foot-ray heights move
+    to the critic-only ``terrain`` group (:class:`~.agents.rsl_rl_ppo_cfg.A2BlindPPORunnerCfg`). Everything else,
+    rewards included, is unchanged, so the run compares one-to-one with ``a2_footray_fast_s0``. Still a teacher: base
+    velocity and the privileged group are not measured on the hardware.
+    """
+
+    observations: BlindObservationsCfg = BlindObservationsCfg()
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.observations.policy.height_scan = None
+
+
+@configclass
+class A2RobustStockFootRayFastBlindHipEnvCfg(A2RobustStockFootRayFastBlindEnvCfg):
+    """:class:`A2RobustStockFootRayFastBlindEnvCfg` plus a hip-abduction pull at every speed (2026-12-01).
+
+    First reward candidate for a natural gait. The perceptive fast run narrowed its hind feet from 0.29 m standing to
+    0.11 m at 2.5 m/s (rear-right foot under the body centre line) and unloaded the front-left foot; the existing pose
+    pull fades out at 1 m/s, so nothing holds the hips at speed. Term: sum over the 4 hips of |q - q_default|, no free
+    band, no fade; -0.2 makes a 0.2 rad inward hip on two legs cost ~0.08 per step.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.rewards.joint_deviation_hip = RewTerm(
+            func=mdp.joint_deviation_l1,
+            weight=-0.2,
+            params={"asset_cfg": SceneEntityCfg("robot", joint_names=".*_hip_joint")},
+        )
+
+
+MAX_LIN_VEL_X_STAND = 2.0
+"""[m/s] Upper end of the forward command of :class:`A2RobustStockFootRayFastBlindHipStandEnvCfg` (the user,
+2026-12-15; the walker's top speed is ~1.4-1.5 m/s)."""
+
+
+@configclass
+class A2RobustStockFootRayFastBlindHipStandEnvCfg(A2RobustStockFootRayFastBlindHipEnvCfg):
+    """The blind default walker (hip pull -0.1) made to stand safely at a small or zero command (2026-12-15).
+
+    ``a2_blind_hip01_long`` braced at a zero command and slowly tipped over its front feet (keyboard play; the terrain
+    survey of the same day: falls where the ground under the front feet is lower). Asked by the user:
+
+    * Base tilt penalty, full at a zero command and gone at 1 m/s (the fade of the joint-pose pull).
+    * A new command every 4-8 s (stock 10 s): two to five commands per 20 s episode, so stops on every tile.
+      Standing share unchanged (5 %).
+    * Forward command -1 to :data:`MAX_LIN_VEL_X_STAND` (was 2.5), still capped to 1.5 m/s on the hardest tiles.
+    * ``feet_air_time`` also at or below a 0.1 m/s command (:func:`~.mdp.feet_air_time_always`); no stepping term.
+
+    Terrain (Sec. S4 lattices), particle-filter curriculum and pushes are the base task's; no fault events.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        # the default run's value (a2_blind_hip01_s0 set it by a hydra override)
+        self.rewards.joint_deviation_hip.weight = -0.1
+        # -5.0: Isaac Lab's flat-terrain ANYmal weight; a 10 deg lean (g_xy^2 = 0.03) costs 0.15 per step at a zero
+        # command, against 1.5 for full tracking. speed_scale 1 m/s: as the joint-pose pull
+        self.rewards.flat_orientation_l2 = RewTerm(
+            func=task_mdp.flat_orientation_l2_slow,
+            weight=-5.0,
+            params={"command_name": "base_velocity", "speed_scale": 1.0},
+        )
+        air = self.rewards.feet_air_time
+        self.rewards.feet_air_time = RewTerm(func=task_mdp.feet_air_time_always, weight=air.weight, params=air.params)
+        command = self.commands.base_velocity
+        command.resampling_time_range = (4.0, 8.0)
+        command.max_lin_vel_x_easy = MAX_LIN_VEL_X_STAND
+        self.curriculum.lin_vel_x.params["max_lin_vel_x"] = MAX_LIN_VEL_X_STAND
+
+
+EXP_KERNELS = {
+    # term: (sigma, weight). sigma = the term's mean value x in a2_blind_hip01_long at iteration 29998
+    # (Episode_Reward / old weight); weight = e * |old weight| * sigma, which keeps the old slope at x = sigma.
+    # Both rounded to clean values (the user, 2026-12-16; within 15 %, the logged means are no more exact).
+    "lin_vel_z_l2": (0.025, 0.15),  # [m^2/s^2], ~0.16 m/s; old -2.0, logged -0.046
+    "ang_vel_xy_l2": (1.0, 0.15),  # [rad^2/s^2]; old -0.05, logged -0.049
+    "dof_torques_l2": (5000.0, 0.15),  # [N^2 m^2], ~20 N m per joint; old -1e-5, logged -0.050
+    "dof_acc_l2": (2.0e5, 0.1),  # [rad^2/s^4], ~130 rad/s^2 per joint; old -2.5e-7, logged -0.043
+    "action_rate_l2": (5.0, 0.2),  # old -0.015, logged -0.070
+    "action_second_difference_l2": (10.0, 0.25),  # old -0.01, logged -0.096
+    "joint_deviation_hip": (0.4, 0.1),  # [rad]; old -0.1, logged -0.037
+    # no logged value at a zero command (the logged mean mixes the fade): sigma chosen
+    "joint_deviation_l1": (0.5, 0.25),  # [rad] beyond the 0.3 rad band, summed; old -0.2
+    "flat_orientation_l2": (0.03, 0.4),  # g_xy^2 of a 10 deg lean; old -5.0 (new term, no log)
+    # x is far below sigma (logged 0.02 contacts per step): weight = |old weight| * sigma keeps the slope at x = 0
+    "undesired_contacts": (0.25, 0.25),  # thigh contacts; old -1.0
+}
+"""Exponential kernels of :class:`A2RobustStockFootRayFastBlindHipStandExpEnvCfg`. The weights sum to 2.0, against
+1.5 for the two tracking terms; at the old policy's values each kernel pays about 0.37 of its weight."""
+
+
+@configclass
+class A2RobustStockFootRayFastBlindHipStandExpEnvCfg(A2RobustStockFootRayFastBlindHipStandEnvCfg):
+    """:class:`A2RobustStockFootRayFastBlindHipStandEnvCfg` with every penalty as a bounded exponential kernel
+    ``w exp(-x / sigma)`` in ``[0, w]`` (:data:`EXP_KERNELS`; the user, 2026-12-15).
+
+    The tracking terms already are exponential kernels. ``feet_air_time`` is left as it is: a signed bonus per
+    touch-down, not a penalty with a zero target; a kernel around a target air time would prescribe a gait.
+    """
+
+    exp_terms: tuple = tuple(EXP_KERNELS)
+    """Penalties turned into kernels; the others keep their unbounded form and old weight."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        for name in self.exp_terms:
+            sigma, weight = EXP_KERNELS[name]
+            term = getattr(self.rewards, name)
+            setattr(
+                self.rewards,
+                name,
+                RewTerm(
+                    func=task_mdp.exp_kernel,
+                    weight=weight,
+                    params={"term_func": term.func, "term_params": dict(term.params), "sigma": sigma},
+                ),
+            )
+
+
+@configclass
+class StandCriticObsCfg(TerrainCriticObsCfg):
+    """:class:`TerrainCriticObsCfg` plus two critic-only terms taken from the LunarLeaper task (2026-12-16)."""
+
+    # [s] per foot, 0-3 s
+    time_since_touchdown = ObsTerm(
+        func=task_mdp.time_since_touchdown,
+        params={"sensor_cfg": SceneEntityCfg("contact_forces", body_names=FEET, preserve_order=True)},
+    )
+    # q - q_default now and one step before [rad]
+    joint_pos_history = ObsTerm(func=mdp.joint_pos_rel, history_length=2)
+
+
+@configclass
+class StandMixObservationsCfg(BlindObservationsCfg):
+    """:class:`BlindObservationsCfg` with the wider critic-only group."""
+
+    terrain: StandCriticObsCfg = StandCriticObsCfg()
+
+
+@configclass
+class A2RobustStockFootRayFastBlindHipStandExpMixEnvCfg(A2RobustStockFootRayFastBlindHipStandExpEnvCfg):
+    """:class:`A2RobustStockFootRayFastBlindHipStandExpEnvCfg` aimed at slow walking (the user, 2026-12-16).
+
+    The standing check of ``a2_blind_hip01_long`` found no falls at a zero command but 4 / 21 / 31 % within a minute
+    at 0.1 / 0.2 / 0.3 m/s.
+
+    * Tilt kernel at every command (no fade): bounded, so a body following stairs loses at most its weight.
+    * Commands: 5 % standing (unchanged), 20 % slow walk (planar speed U(0, 0.4) m/s, any direction), the rest as
+      before. Planar commands below 0.3 m/s go from ~4 % to ~19 %.
+    * Critic only: time since touch-down per foot and the joint positions of the previous step. The actor is unchanged.
+    """
+
+    observations: StandMixObservationsCfg = StandMixObservationsCfg()
+
+    def __post_init__(self):
+        super().__post_init__()
+        sigma, weight = EXP_KERNELS["flat_orientation_l2"]
+        self.rewards.flat_orientation_l2 = RewTerm(
+            func=task_mdp.exp_kernel,
+            weight=weight,
+            params={"term_func": mdp.flat_orientation_l2, "term_params": {}, "sigma": sigma},
+        )
+        self.commands.base_velocity.rel_slow_envs = 0.2
+        self.commands.base_velocity.slow_speed_max = 0.4
+        # as every blind task: no height scan in the actor (the observation group was replaced above)
+        self.observations.policy.height_scan = None
+
+
+@configclass
+class A2RobustStockFootRayFastBlindHipStandMixHybridEnvCfg(A2RobustStockFootRayFastBlindHipStandExpMixEnvCfg):
+    """:class:`A2RobustStockFootRayFastBlindHipStandExpMixEnvCfg` with kernels on the posture terms only
+    (the user, 2026-12-16).
+
+    ``a2_stand_mix_s0`` (every penalty a kernel, from scratch) ended with a shaking gait: action noise 1.25, the
+    action-rate, second-difference and joint-acceleration kernels paying 0.000 of their weight. A kernel fitted to
+    the converged policy is flat at the values of a fresh one, so it gives no gradient. Here the regularisers
+    (velocities, torque, acceleration, action smoothness, thigh contacts) are unbounded again with their old
+    weights; the terms with a target pose stay kernels (hip and joint deviation, tilt).
+    """
+
+    exp_terms: tuple = ("joint_deviation_hip", "joint_deviation_l1")  # the tilt kernel is set by the parent

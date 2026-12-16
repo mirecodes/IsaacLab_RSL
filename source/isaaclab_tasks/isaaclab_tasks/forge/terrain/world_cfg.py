@@ -72,6 +72,8 @@ def default_terrains() -> dict:
         "sand_field": SandFieldCfg(),
         # support lost right after touchdown (sand with collapsing crust patches)
         "crust_collapse": SandFieldCfg(crust_prob=0.4),
+        # the whole ground is granular soil (3D-RFT, ``SoilCfg``) on gentle hills; the difficulty sets the softness
+        "sand_dunes": HillsCfg(difficulty_range=(0.0, 1.0), **GENTLE),
     }
 
 
@@ -156,6 +158,31 @@ class CollapseCfg:
     """``"soften"``: stiffness / 10. ``"disable"``: stiffness x 1e-4, the foot drops to the hardpan."""
     recover_time: float = 30.0
     """Seconds until a collapsed patch is restored."""
+
+
+@configclass
+class SoilCfg:
+    """Granular ground of the soil terrains: the whole terrain is sand under 3D resistive force theory (3D-RFT,
+    Agarwal et al., PNAS 2023), ported from LunarLeaper (``soft_contact/``, ``REPORT.md``).
+
+    The feet and calves lose their rigid terrain contact; each surface element of their colliders buried at depth
+    ``z`` gets the stress ``xi * alpha(n, v) * z`` (``alpha`` from the paper's fit, ``xi`` the soil's scaling), plus
+    LunarLeaper's static branch (a loaded foot rests instead of creeping) and slope weakening. The other bodies keep
+    their rigid contact with the surface.
+    """
+
+    terrains: tuple[str, ...] = ("sand_dunes",)
+    """Terrain types whose whole ground is soil."""
+    xi: tuple[float, float] = (5.0e6, 5.15e5)
+    """Soil scaling [Pa/m] at difficulty 0 and 1, interpolated log-linearly per foot from the tile under it: from
+    firm (LunarLeaper's curriculum start) to the sand LunarLeaper identified with a fall cone (5.15e5)."""
+    bodies: dict[str, float] = {".*_calf": 1.0e-4}
+    """Bodies whose colliders take the soil force -> area [m^2] of one surface element (LunarLeaper's 1 cm^2). The
+    calf link's colliders include the foot sphere (the foot prim is nested in the calf and welded to it), so the calf
+    gets the force of foot and shank together; RFT on the foot as well would count the sphere twice. The shank is
+    included because a foot sinks deeper than its 0.032 m radius in loose sand."""
+    filtered: tuple[str, ...] = (".*_calf", ".*_foot")
+    """Bodies that lose their rigid contact with the terrain."""
 
 
 @configclass
@@ -244,6 +271,11 @@ class TerrainWorldCfg:
     sand: SandCfg = SandCfg()
     collapse: CollapseCfg = CollapseCfg()
     rocks: RockCfg = RockCfg()
+    soil: SoilCfg = SoilCfg()
+
+    @property
+    def is_soil(self) -> bool:
+        return self.terrain in self.soil.terrains
 
     @property
     def template(self) -> TerrainTemplateCfg:

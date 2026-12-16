@@ -7,7 +7,8 @@
 
 Rule, checked after every ``env.step`` of the PPO rollout:
 
-* A few envs (at most ``NAN_GUARD_MAX_FRACTION`` of all, default 1 %) return non-finite observations or rewards, while
+* A few envs (at most ``NAN_GUARD_MAX_FRACTION`` of all, default 1 %) return non-finite observations or rewards, or a
+  step reward larger than ``NAN_GUARD_REWARD_LIMIT`` in magnitude (default 1000; a finite simulation blow-up), while
   the actions and every network parameter are finite: those envs are reset, the iteration's rollout so far is
   discarded (the rollout storage is cleared before any update has seen it), and the same iteration is collected
   again from the envs' current states. No corrupted step enters training, so there is no reward to fake for it.
@@ -37,6 +38,7 @@ import rsl_rl.runners.on_policy_runner as opr  # noqa: E402
 import torch  # noqa: E402
 
 MAX_FRACTION = float(os.environ.get("NAN_GUARD_MAX_FRACTION", "0.01"))
+REWARD_LIMIT = float(os.environ.get("NAN_GUARD_REWARD_LIMIT", "1000"))
 HISTORY = 5
 RECUR_STEPS = 10
 MAX_REDOS = 5
@@ -133,7 +135,10 @@ class _Guard:
                 if n_bad:
                     lines.append(f"  obs {group}/{name}: {n_bad} of {width} columns non-finite")
                 start += width
-        lines.append(f"  rewards non-finite in {int(_bad_rows(rew).sum())} envs")
+        lines.append(
+            f"  rewards non-finite in {int(_bad_rows(rew).sum())} envs; rewards of these envs: "
+            + ", ".join(f"{x:.4g}" for x in rew.reshape(-1)[ids[:16]].tolist())
+        )
         now = _snapshot(env)
         bad = [k for k, v in now.items() if _bad_rows(v)[ids].any()]
         lines.append(f"  non-finite in these envs: {bad}")
@@ -159,7 +164,7 @@ class _Guard:
             nan = torch.full((1, robot.num_joints), float("nan"), device=env.device)
             robot.write_joint_velocity_to_sim_index(velocity=nan, env_ids=torch.tensor([0], device=env.device))
         obs, rew, dones, extras = self.step_fn(actions)
-        rows = _bad_rows(rew.reshape(-1, 1))
+        rows = _bad_rows(rew.reshape(-1, 1)) | (rew.reshape(-1).abs() > REWARD_LIMIT)
         for group in obs.keys():
             rows |= _bad_rows(obs[group])
         if not rows.any():

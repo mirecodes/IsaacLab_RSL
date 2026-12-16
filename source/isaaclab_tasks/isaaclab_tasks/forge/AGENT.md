@@ -14,15 +14,23 @@ forge/
       agents/rsl_rl_ppo_cfg.py
       mdp/                     this task's own terms
       REPORT.md
+  velocity/go2_velocity/       first study (Go2 robust vs energy teacher); kept as the code-style reference
+  velocity/a2_velocity/        A2 walking tasks; the blind default walker (`...-RobustStock-FootRay-Fast-Blind-Hip`)
+                               is the base of `recovery` and of the terrain play tasks
+  velocity/a2_unitree/         Unitree's own A2 rough-terrain task (unitree_rl_mjlab port, untuned) and its blind student
+  velocity/anymal_d_robust/    ANYmal D walking tasks and the lattice terrains; base of `recovery` on ANYmal D
+  velocity/recovery/           recovery policy (A2, ANYmal D): fault vector input, event-linked risk in the rewards
   terrain/                     terrain-generation templates (templates/<type>.py) and play tasks
                                IsaacContrib-Terrain-<Type>-<Policy>; add a terrain type there, see its REPORT.md
   surveillance/                deployment of the trained A2 policies on the terrain maps for fall collection,
                                IsaacContrib-Surveillance-<Type>-<Policy>; scripts in scripts/forge/surveillance
-  fault_injector/              fault-injection templates (injector.py: motor, foot_stuck.py) that tasks add to their
-                               env cfg; see its README.md
-  fault_detector/<detector>/   data-collection tasks for fault detectors; the detectors train offline in
-                               scripts/forge/fault_detector
+  fault_injector/              fault-injection templates (injector.py: motor, foot_stuck.py, slip.py) that tasks add
+                               to their env cfg; see its README.md
 ```
+
+Removed on 2026-12-14 (finished studies, all in git at `ce496f256`): `velocity/{a2_amble, anymal_d_amble,
+a2_soft_step, a2_leg_guard, a2_fault_aware, fault_signal}`, `fault_detector/` and their `scripts/forge/` folders.
+Restore one with `git checkout ce496f256 -- <path>`.
 
 ## Workflow
 

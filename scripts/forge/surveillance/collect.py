@@ -554,7 +554,7 @@ def main() -> None:
     parser.add_argument("--sub_terrains", nargs="+", default=None, help="Keep only these sub-terrains.")
     parser.add_argument("--output_dir", default=None, help="Default: logs/surveillance/<experiment>/<time>_<run>.")
     parser.add_argument("--extra_obs", type=int, default=0, help="Append this many zeros to the policy input, for a "
-                        "policy trained with a flag or mode input (forge/velocity/a2_leg_guard).")  # fmt: skip
+                        "policy trained with extra inputs (a flag, mode or fault-signal group).")  # fmt: skip
     parser.add_argument("--stream_s", type=float, default=0.0, help="Instead of event windows, log every robot at "
                         "every step, in chunks of this many seconds (stream/<chunk>.npz, STREAM_KEYS).")  # fmt: skip
     fault_args, argv = parser.parse_known_args(sys.argv[1:])

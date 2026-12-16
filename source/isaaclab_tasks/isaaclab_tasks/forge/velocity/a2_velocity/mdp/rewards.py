@@ -246,6 +246,67 @@ def joint_deviation_l1_slow(
     return excess.sum(dim=1) * (1.0 - speed / speed_scale).clamp(0.0, 1.0)
 
 
+def flat_orientation_l2_slow(
+    env: ManagerBasedRLEnv,
+    command_name: str,
+    speed_scale: float = 1.0,
+    asset_cfg: SceneEntityCfg = SceneEntityCfg("robot"),
+) -> torch.Tensor:
+    """``(g_x^2 + g_y^2) * clip(1 - |v_cmd_xy| / speed_scale, 0, 1)``: the base tilt (gravity direction in the base
+    frame, unit vector), full at a zero command and fading linearly to nothing at ``speed_scale`` [m/s] and above
+    (user's design, 2026-12-15: the walker leaned forward over its front feet while standing, and no term saw a
+    constant tilt)."""
+    asset: Articulation = env.scene[asset_cfg.name]
+    tilt = torch.sum(torch.square(asset.data.projected_gravity_b.torch[:, :2]), dim=1)
+    speed = torch.linalg.norm(env.command_manager.get_command(command_name)[:, :2], dim=1)
+    return tilt * (1.0 - speed / speed_scale).clamp(0.0, 1.0)
+
+
+def feet_air_time_always(
+    env: ManagerBasedRLEnv, command_name: str, sensor_cfg: SceneEntityCfg, threshold: float
+) -> torch.Tensor:
+    """The stock ``feet_air_time`` without its zero below a 0.1 m/s command (user, 2026-12-15: keep the term on while
+    standing, no explicit stepping reward).
+
+    At a touch-down, per foot: ``t_air - threshold`` [s] above a 0.1 m/s command (stock); ``min(t_air, threshold)``
+    at or below it, because the stock form is negative for every swing shorter than ``threshold`` and would pay the
+    standing robot for keeping its feet down."""
+    contact_sensor: ContactSensor = env.scene.sensors[sensor_cfg.name]
+    first_contact = contact_sensor.compute_first_contact(env.step_dt).torch[:, sensor_cfg.body_ids]
+    last_air_time = contact_sensor.data.last_air_time.torch[:, sensor_cfg.body_ids]
+    walking = torch.linalg.norm(env.command_manager.get_command(command_name)[:, :2], dim=1, keepdim=True) > 0.1
+    per_foot = torch.where(walking, last_air_time - threshold, last_air_time.clamp(max=threshold))
+    return torch.sum(per_foot * first_contact, dim=1)
+
+
+class exp_kernel(ManagerTermBase):
+    """``exp(-x / sigma)`` of a non-negative penalty term ``x = term_func(env, **term_params)``: 1 at ``x = 0``,
+    0.37 at ``x = sigma``, so the weighted term lies in ``[0, weight]`` (user, 2026-12-15: bounded rewards).
+
+    ``term_func`` is a reward function or a :class:`ManagerTermBase` class. The reward manager does not resolve
+    :class:`SceneEntityCfg` values nested in ``term_params``; they are resolved here.
+    """
+
+    def __init__(self, cfg: RewardTermCfg, env: ManagerBasedRLEnv):
+        super().__init__(cfg, env)
+        func, params = cfg.params["term_func"], cfg.params["term_params"]
+        for value in params.values():
+            # a second resolve of a name pattern raises; skip a cfg that already holds its ids
+            if isinstance(value, SceneEntityCfg) and value.body_ids == slice(None) and value.joint_ids == slice(None):
+                value.resolve(env.scene)
+        self._term = None
+        if isinstance(func, type) and issubclass(func, ManagerTermBase):
+            self._term = func(RewardTermCfg(func=func, weight=1.0, params=params), env)
+
+    def reset(self, env_ids: Sequence[int] | None = None) -> None:
+        if self._term is not None:
+            self._term.reset(env_ids)
+
+    def __call__(self, env: ManagerBasedRLEnv, term_func, term_params: dict, sigma: float) -> torch.Tensor:
+        value = (self._term or term_func)(env, **term_params)
+        return torch.exp(-value / sigma)
+
+
 def mechanical_power(env: ManagerBasedRLEnv, asset_cfg: SceneEntityCfg = SceneEntityCfg("robot")) -> torch.Tensor:
     """``tau^T q_dot`` [W]: summed joint mechanical power, signed as in Fu et al. 2021 (Eq. 5)."""
     asset: Articulation = env.scene[asset_cfg.name]

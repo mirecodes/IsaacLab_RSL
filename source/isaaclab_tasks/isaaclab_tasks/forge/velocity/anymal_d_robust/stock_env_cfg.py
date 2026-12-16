@@ -20,7 +20,7 @@ user on 2026-11-22.
 
 import dataclasses
 
-from isaaclab.envs.mdp import UniformVelocityCommandCfg
+from isaaclab.envs.mdp import UniformVelocityCommandCfg, joint_deviation_l1
 from isaaclab.managers import CurriculumTermCfg as CurrTerm
 from isaaclab.managers import EventTermCfg as EventTerm
 from isaaclab.managers import ObservationGroupCfg as ObsGroup
@@ -32,6 +32,7 @@ from isaaclab.utils import configclass
 from isaaclab.utils.noise import UniformNoiseCfg as Unoise
 from isaaclab.visualizers import VisualizerCfg
 
+from isaaclab_tasks.core.velocity import mdp as core_mdp
 from isaaclab_tasks.core.velocity.config.anymal_d.rough_env_cfg import AnymalDRoughEnvCfg
 from isaaclab_tasks.core.velocity.velocity_env_cfg import (
     CurriculumCfg,
@@ -400,6 +401,75 @@ class AnymalDRobustStockFootRayFastPrivilegedEnvCfg(AnymalDRobustStockFootRayPri
                 "step": 0.5,
                 "threshold": 0.7,
             },
+        )
+
+
+@configclass
+class TerrainCriticObsCfg(ObsGroup):
+    """The foot rays of :class:`AnymalDRobustStockFootRayPrivilegedEnvCfg` for the critic only (noiseless)."""
+
+    foot_heights = ObsTerm(func=task_mdp.foot_height_scan, params={"sensor_names": FOOT_SCANNERS}, clip=(-1.0, 1.0))
+
+    def __post_init__(self):
+        self.enable_corruption = False
+        self.concatenate_terms = True
+
+
+@configclass
+class BlindObservationsCfg(PrivilegedObservationsCfg):
+    """:class:`PrivilegedObservationsCfg` plus the critic-only ``terrain`` group."""
+
+    terrain: TerrainCriticObsCfg = TerrainCriticObsCfg()
+
+
+@configclass
+class AnymalDRobustStockFootRayFastBlindEnvCfg(AnymalDRobustStockFootRayFastPrivilegedEnvCfg):
+    """:class:`AnymalDRobustStockFootRayFastPrivilegedEnvCfg` with the foot rays taken out of the actor (2026-12-01).
+
+    Asked by the user on 2026-12-01 after Weekly #8 (supervisors: no perceptive teacher for a blind student). The
+    actor keeps ``policy`` (proprioception, base velocity, command) and ``privileged``; the 36 foot-ray heights move
+    to the critic-only ``terrain`` group (:class:`~.agents.rsl_rl_ppo_cfg.AnymalDBlindPPORunnerCfg`). Everything
+    else, rewards included, is unchanged, so the run compares one-to-one with ``anymal_d_footray_fast_s1``. Still a
+    teacher: base velocity and the privileged group are not measured on the hardware.
+    """
+
+    observations: BlindObservationsCfg = BlindObservationsCfg()
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.observations.policy.height_scan = None
+
+
+@configclass
+class AnymalDRobustStockFootRayFastBlindPoseEnvCfg(AnymalDRobustStockFootRayFastBlindEnvCfg):
+    """:class:`AnymalDRobustStockFootRayFastBlindEnvCfg` plus a pull towards the default joint pose (2026-12-01).
+
+    First reward candidate for a natural gait. Since the foot-ray task the hind feet sit 0.1-0.24 m forward under the
+    body, the front feet 0.3-0.5 m ahead, the base is low (0.35-0.47 m above the front feet vs 0.64 m in
+    ``anymal_d_smooth_s0``) and the LF knee folds the other way (KFE up to +3.58 rad); the stock rewards have no
+    posture term. Term: sum over the 12 joints of |q - q_default|, the A2 posture term that fixed A2's lopsided stance
+    (``PostureRewardsCfg``, -0.05).
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.rewards.joint_deviation_l1 = RewTerm(func=joint_deviation_l1, weight=-0.05)
+
+
+@configclass
+class AnymalDRobustStockFootRayFastBlindPoseStillEnvCfg(AnymalDRobustStockFootRayFastBlindPoseEnvCfg):
+    """:class:`AnymalDRobustStockFootRayFastBlindPoseEnvCfg` that stands still at a zero command (2026-12-02).
+
+    The pose run kept stepping at a zero command (up to 5 lift-offs/s per foot); the ANYmal D tasks never sample a
+    zero command. Adds 5 % standing robots (as A2) and Isaac Lab's ``stand_still_joint_deviation_l1`` (sum over the
+    12 joints of |q - q_default| while the commanded planar speed is below 0.06 m/s), weight -0.5.
+    """
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.commands.base_velocity.rel_standing_envs = 0.05
+        self.rewards.stand_still = RewTerm(
+            func=core_mdp.stand_still_joint_deviation_l1, weight=-0.5, params={"command_name": "base_velocity"}
         )
 
 

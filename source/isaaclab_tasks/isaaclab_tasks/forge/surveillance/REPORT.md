@@ -2,7 +2,7 @@
 
 **Gym IDs:** `IsaacContrib-Surveillance-<Type>-{Robust,Energy}[-Hard]`, `<Type>` as in `forge/terrain` plus `slip_field`, `mixed_field` (44 tasks)
 **Base:** `A2RobustTerrainEnvCfg`, `A2EnergyTerrainEnvCfg` (`forge/terrain`), with the trained tasks' runner cfgs ·
-**Copied from:** `isaaclab.envs.mdp.reset_root_state_uniform` (`mdp/events.py`) · **Sources:** the user's request of 2026-10-25
+**Copied from:** `isaaclab.envs.mdp.reset_root_state_uniform` (`mdp/events.py`), `forge/velocity/a2_velocity/mdp/patterns.py` (`mdp/patterns.py`) · **Sources:** the user's request of 2026-10-25
 
 ## 1. Summary
 
@@ -148,6 +148,26 @@ motor-strength observation reads the nominal 1 (`mdp.nominal_motor_strength`). U
 Robust policy only, on six maps: `...-Robust-Hard-Stress<N>` applies tier `N` of `env_cfg.STRESS` after `apply_hard`
 (knobs and values there; counts per map in `STRESS_TIERS`). They are test settings, not a campaign;
 results in `results/reports/surveillance/20261109_stress_tiers`.
+
+### 3.9 `-Unitree` tasks (Unitree's blind A2 student)
+
+`IsaacContrib-Surveillance-<Type>-Unitree` (one per terrain type, 18) is `A2UnitreeDeployEnvCfg`: it inherits
+`A2UnitreeRoughStudentEnvCfg` (`forge/velocity/a2_unitree`; robot, actuators, observations, actions, command,
+student history unchanged) and swaps only the terrain, with `forge/terrain`'s `apply_terrain` on
+`deploy_world(terrain, full=True)`: all `FULL_LEVELS` = 5 difficulty rows ($d$ = 0.4 ... 1.0, `FULL_TILES` = 2 tiles each, 40
+robots), not rows 1-3. Two tiles, not five: the 5 x 5 collider (32 million faces) and even 5 x 3 (19 million) ran out of
+memory in Newton's model build on an 11 GB 2080 Ti holder (8 GB host memory) shared with a training run; 5 x 2 (13 million
+faces) still did, 5 x 1 (6 million) ran. Whether 5 x 2 fits an empty GPU or a larger holder is not verified;
+`collect_falls.py --tiles_per_level` shrinks the map further. The runner cfg is the student's (`DistillationRunner`; an MLP on a 10-step history in the
+observation, so nothing recurrent to reset). What `apply_terrain` changes besides the map: the startup foot-friction
+randomization is removed (the terrain event owns the foot friction, nominal 0.8 off the slip and ice patches; Unitree
+trained with $\mu \in [0.3, 1.6]$), the curriculum is removed, and the terrain event and its trigger (`TRIGGERS`) are
+added. Kept: the training's velocity kick every 5-6 s, now `mdp.push_kick` (the same `push_by_setting_velocity` that
+remembers which robots it kicked; `collect_falls.py` writes it as `push_active`; `--no_push` removes it). Play mode is
+`ManagerBasedRLEnvCfg.play_mode` (no observation noise), not Unitree's, which cuts the map to 5 x 5 tiles.
+Added: a 9-ray scan per foot (`foot_ray_<leg>`, ray 0 under the foot, 8 on a circle of 0.0867 m; no policy group reads
+it), because Unitree's own foot scanner has 6 ring rays at 3 cm and no centre ray. No terminations are changed here;
+`collect_falls.py` removes them all. The `-Unitree` tasks have no `-Hard`, `-Faults` or stress variants.
 
 ## 4. Deviations
 
@@ -341,6 +361,11 @@ the proprioception does not tell how the robot will fall; v1's higher numbers (0
 `upright_hit` gravel falls.
 
 ## 6. Changelog
+
+- 2026-12-16: `IsaacContrib-Surveillance-<Type>-Unitree` (18 tasks, §3.9): Unitree's blind A2 student on the full
+  5-row map (`deploy_world(full=True)`), `mdp.push_kick` and `mdp.ConcentricCirclesPatternCfg` (copied from
+  `forge/velocity/a2_velocity/mdp/patterns.py`; 9-ray foot scan). Existing task ids unchanged. Reason: fall collection
+  of the Unitree student evenly over terrain types and levels (`scripts/forge/surveillance/collect_falls.py`).
 
 - 2026-11-09: `-Hard-Stress<N>` test tiers of the robust policy (§3.8). Reason: the user's request (0-6 falls on six `-Hard`
   maps).

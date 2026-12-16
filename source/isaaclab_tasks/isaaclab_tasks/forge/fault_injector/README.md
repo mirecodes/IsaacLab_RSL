@@ -5,8 +5,8 @@ Random mid-episode faults that a task adds to its env cfg. Shared infrastructure
 
 | Template | File | Fault |
 | --- | --- | --- |
-| Motor power out / power loss / torque-constant loss | [injector.py](injector.py) | one joint per episode, permanent from a random onset |
-| Foot stuck (foot point / calf weld / calf slide) | [foot_stuck.py](foot_stuck.py) | one foot per episode, from a random onset until the robot pulls it free |
+| Motor power out / power loss / torque-constant loss | [injector.py](injector.py) | one joint per episode, from a random onset, permanent or for `duration_s` |
+| Foot stuck (foot point / calf weld / calf slide) | [foot_stuck.py](foot_stuck.py) | one foot per episode, from a random onset until the robot pulls it free or `duration_s` ends |
 
 ## Motor power out / power loss / torque-constant loss
 
@@ -60,7 +60,7 @@ drawn from a `torch.Generator` seeded with `seed` (default: the env seed), so a 
   native actuators (`use_newton_actuators = True`, used for training) accept only the stock actuator classes, so
   `add_motor_faults` sets `use_newton_actuators = False` and the DC motor runs in Isaac Lab. Both run the same
   DC-motor model; the nominal behaviour of the frozen policy under this path is checked in the detector study
-  (`forge/fault_detector/motor_failure_detector/REPORT.md`).
+  (`forge/fault_detector/motor_failure_detector/REPORT.md`; removed on 2026-12-14, in git at `ce496f256`).
 - **The injector owns schedule, health and labels**; the actuator only reads `health`. One `interval` event at
   policy rate is enough: the fault starts at a policy step, as the labels are per policy step.
 - **Torque-constant loss (`kt_loss`, 2026-10-26)**: the same torque law as a power loss (gain and limit scaled by
@@ -69,9 +69,12 @@ drawn from a `torch.Generator` seeded with `seed` (default: the env seed), so a 
 - **LSTM actuator net** (2026-11-28, ANYmal D): `FaultyActuatorNetLSTM` puts the same health on the ANYdrive LSTM
   net's clipped output (torque and torque limit scaled by $h$); `add_motor_faults` picks it for an
   `ActuatorNetLSTMCfg` group (ANYmal: `actuator="legs"`). Both classes share `FaultyActuatorMixin`.
-- **Not implemented** (spec "cfg hook only"): recovery (`recover_prob`) and several faulty joints
-  (`max_faulty_joints`). Add them in `MotorFaultInjector.reset` / `__call__` when a study needs them; the labels
-  (`fault_mask` per joint) already allow several joints.
+- **Temporary faults** (2026-11-30, `duration_s`, default None = permanent): the joint is healthy again
+  $U(\text{duration\_s})$ after the onset. The duration is drawn after every other draw, and only when set, so a
+  seed without it gives the schedule of earlier datasets.
+- **Not implemented** (spec "cfg hook only"): several faulty joints (`max_faulty_joints`). Add it in
+  `MotorFaultInjector.reset` / `__call__` when a study needs it; the labels (`fault_mask` per joint) already allow
+  several joints.
 
 ## Foot stuck
 
@@ -175,8 +178,10 @@ that saw the anchor (as `onset_step` of the motor fault), `escape_step` the firs
   1500 N pull). The crevice spreads the hold evenly over the calf. As a rigid calf only feels the resultant, it is
   still one wrench at the foot origin, now with the stiffness of the distributed load.
 - **Stick in contact only**: a foot caught mid-swing is not a stuck foot.
-- **Not implemented**: several stuck events per episode, a stuck duration limit. Add them in `FootStuckInjector`
-  when a study needs them.
+- **Duration limit** (2026-11-30, `duration_s`, default None = held until pulled free): the foot is released
+  $U(\text{duration\_s})$ after it stuck if not pulled free before (counted from `stuck_step`; `escape_step` is set,
+  `escape_push` stays 0). Drawn last and only when set, so seeded schedules without it are unchanged.
+- **Not implemented**: several stuck events per episode. Add them in `FootStuckInjector` when a study needs them.
 - **Old GPUs** (2026-11-30): the batched `torch.linalg.solve` of `apply_anchor` has no kernel for compute
   capability below 8 in this torch build (RTX 2080 Ti: "no kernel image is available"); `_solve` uses Gaussian
   elimination with partial pivoting in plain tensor ops there (`_gauss_solve`, 6 x 6 and 18 x 18 systems; matches

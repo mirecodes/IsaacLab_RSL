@@ -15,6 +15,7 @@ These scripts play a trained RSL-RL locomotion policy on many robots in parallel
 | [reflex.py](reflex.py) | Isaac Lab, GPU. Closed-loop test of a precursor reflex for the Robust policy: on each terrain-event onset (privileged flags = a perfect onset detector), after a latency, the command is replaced (back / stop / slow) for a while; falls and forward progress per robot-minute against no reflex. Optional learned gate (`--gate_model`), random firing (`--fire_prob`), and onset logging for training a gate (`--log_onsets`). |
 | [counterfactual.py](counterfactual.py) | Isaac Lab, GPU. Restores the logged state before each recorded fall (root, joints, last actions; Robust also the CPG phase), then runs one reaction: command (continue / slow / stop / back, Robust only) or posture override of the joint targets (stand / crouch / wide / pause, both policies). Records base contact, max and final tilt, leg contact and distance travelled; control restores from windows without a fall. |
 | [test_analyze.py](test_analyze.py), [test_campaign.py](test_campaign.py) | Checks of the geometry helpers of `analyze.py` and of the summary of `campaign.py`. |
+| [collect_falls.py](collect_falls.py), [collect_falls.sh](collect_falls.sh), [falls_quota.py](falls_quota.py), [test_collect_falls.py](test_collect_falls.py) | Isaac Lab, GPU. Fall sequences of a policy evenly over the difficulty levels of one terrain map (fall = tilt + base contact), with exposure per level and level-matched controls; `.sh` runs it for the newest Unitree student on several terrain types; `falls_quota.py` is the standard-library quota rule. See "Fall sequences of the Unitree A2 student". |
 
 ## Usage
 
@@ -126,6 +127,37 @@ uv run --no-project --with numpy --with scikit-learn --with matplotlib python sc
 uv run --no-project --with torch --with numpy --with scikit-learn --with matplotlib python \
     scripts/forge/surveillance/classify.py results/fetch/isaaclab3/surveillance/v3_hard/Robust/mixed_field \
     --out results/reports/surveillance/20261031_hard_terrain/data/classify_v3/Robust_mixed
+```
+
+### Fall sequences of the Unitree A2 student (`collect_falls.py`)
+
+`collect_falls.py` is the home of fall-sequence collection (it replaces the `--survey` path of
+`scripts/forge/state_est/collect_v5.py`). It plays `IsaacContrib-Surveillance-<Type>-Unitree` (Unitree's blind A2
+student on the **full** map: 5 difficulty rows x 2 tiles, one terrain type; `--tiles_per_level` for fewer or more) and keeps `--pre` s before and `--post` s
+after every fall (tilt above `--tilt_deg` with base contact; a robot that only stops is not a failure), plus at most one
+level-matched control window per kept fall. Quota: `--target` falls per map, `target / levels` per difficulty level;
+every `--stage_minutes` (default 5) a level that would miss its quota at its measured fall rate hands the rest to the next harder
+level (`falls_quota.py`, checked by `test_collect_falls.py`). A level whose **tracking ratio** (sum of the speed along the
+command / sum of the commanded forward speed, over the walking steps with a commanded forward speed above 0.1 m/s) is
+below `--min_track` (default 0.5, counted after 600 robot-s of exposure) is one where the policy does not walk: it takes
+no handed-over quota (that skips to the next harder level) and no extra spawn share (only the `--min_share` floor), and
+its unfilled quota is reported as `quota_shortfall`, not passed on. `--d_range LO HI` makes the 5 rows span difficulty LO..HI instead of
+the terrain template's range (e.g. `--d_range 0 0.6` keeps the rows the student still walks); the range as built is in the h5
+attrs and the summary as `difficulty_range`. Robots stay on their spawn tile for a round and are steered
+over waypoints (`falls_waypoints.py`: spawn -> via point in the centre square (`--centre_frac` x tile) -> rim point of
+the inset square (tile minus `--edge_margin`) -> via -> ..., yaw rate `--k_yaw` x heading error up to `--wz_max`, speed
+from the `--vx` / `--p_zero` / `--hold` schedule), so every leg crosses the middle and turns inside the inset square.
+Windows in which the robot leaves its tile or goes more than 0.5 m beyond the inset square (`off_tile`), or whose base z
+goes below -10 m, are dropped and counted. Output per terrain type: `none.h5` (format of `collect_v5.py
+--survey`, so `results/reports/state_est/20261215_terrain_events/scripts/{events,screen}.py` read it; plus
+`event_<flag>_<foot>` terrain event flags and `push_active`), `falls_summary.json` and `none_summary.txt` (robot-seconds,
+falls seen / kept, fall rate, quota, `track_ratio` and `handover_blocked` per level, and the `quota_shortfall`).
+
+```bash
+# newest student under logs/rsl_rl/$STUDENT_EXPERIMENT (default a2_unitree_student), last checkpoint, one run per type
+euler enqueue falls_unitree -- bash scripts/forge/surveillance/collect_falls.sh logs/falls/unitree \
+    sand_field slip_field boxes -- --target 500 --max_minutes 60
+python scripts/forge/surveillance/test_collect_falls.py        # the quota rule, no simulator needed
 ```
 
 ### Single collections
@@ -534,6 +566,14 @@ Choices the request left open, and how they were made here:
 
 ## Changelog
 
+- 2026-12-16 (evening): `collect_falls.py` writes a per-level `track_ratio` (summary and `none_summary.txt`); new
+  `--min_track` (hand-over guard in `falls_quota.py`: a level where the policy does not walk takes no handed-over quota
+  and no extra spawn share, its quota is a reported `quota_shortfall`) and `--d_range LO HI`; `--stage_minutes` now 5.
+  Reason: the 20 min gate run (student_falls_v1) had 3-4.5 falls per robot-minute at levels 3-4 of the stairs and
+  rough_slope maps with a robot that barely moves, and `--stage_minutes` equal to `--max_minutes` never handed over.
+- 2026-12-16: `collect_falls.py` / `.sh` / `falls_quota.py` / `test_collect_falls.py`: fall collection of the Unitree A2
+  student on the full terrain maps (ported from `state_est/collect_v5.py --survey`, no stall test, quota per
+  difficulty level). Reason: one home for fall collection, evenly over terrain types and levels.
 - 2026-11-09: "Rule flags" gives the meaning of the types A–E, an "Implementation" part with the formula of every rule
   and the privileged and terrain labels of `taxonomy.py`, the physical state of `sequences.py` (z-state), and a worked
   example from a real fall. Documentation only.
