@@ -22,8 +22,10 @@ from the keyboard only, on every robot from the next step (the clock of robot 0)
 Meant for ``-Blind-Hidden`` / ``-Blind-Retreat``, whose risk follows the faults; older variants still fire random
 risk events that slow the robot without a fault. Pushes are off (play mode).
 
-Terrain: ``--terrain type:level`` sends every reset to one tile, lattice point ``level`` (0 easiest, 1 hardest) of
-every parameter of that terrain type (``render_recovery.py --segments``); without it, the easiest tile of a random type.
+Terrain: ``--terrain type:level`` (``level`` 0 easiest, 1 hardest). On lattice terrain every reset goes to one tile,
+lattice point ``level`` of every parameter of that type (``render_recovery.py --segments``); without it, the easiest
+tile of a random type. On other generators (Unitree's) the map holds only that type, every tile at that difficulty;
+without it, the play-mode map (5 x 5 tiles of every type and difficulty).
 
 Needs a Kit window (the keyboard is read through carb). Usually started through ``play_keyboard.sh`` (picks the
 policy and its version, see ``scripts/forge/README.md``). Base walking policy and fault-safe policy (ours; "recovery"
@@ -33,7 +35,8 @@ in the task names, not a fall-recovery policy) on the same task
     python scripts/forge/play_keyboard.py --task IsaacContrib-Velocity-Recovery-A2-Blind-Retreat \\
         --checkpoint logs/rsl_rl/a2_blind/<run>_a2_blind_hip01_long/model_<N>.pt --widen --terrain stairs:0.3 --viz kit
 
-Any other velocity task works too (commands only, no fault keys; ``--terrain`` on lattice terrains only).
+Any other velocity task with a ``base_velocity`` command works too, e.g. the Unitree-recipe students (commands only,
+no fault keys).
 """
 
 # set before importing anything that defines Warp kernels (see play.py)
@@ -105,10 +108,21 @@ def main() -> None:
         cmd_cfg.resampling_time_range = (1e6, 1e6)
         # no time-out resets while driving (1 h)
         env_cfg.episode_length_s = 3600.0
-        # every reset on the easiest tile of a random type (as render_recovery.py)
+        # lattice terrain (particle-filter curriculum): every reset on the easiest tile of a random type (as
+        # render_recovery.py), or on the --terrain tile, pinned once the env exists
         terrain_curriculum = getattr(env_cfg.curriculum, "terrain_particle_filter", None)
         if terrain_curriculum is not None:
             terrain_curriculum.params["warmup_iterations"] = 10**9
+        if args.terrain:
+            type_name, level = args.terrain.split(":")
+            generator = env_cfg.scene.terrain.terrain_generator
+            if type_name not in generator.sub_terrains:
+                raise ValueError(f"terrain type '{type_name}' not in this task's {list(generator.sub_terrains)}")
+            if terrain_curriculum is None:
+                # any other generator (e.g. Unitree's): only that type, every tile at that difficulty
+                generator.sub_terrains = {type_name: generator.sub_terrains[type_name].replace(proportion=1.0)}
+                generator.difficulty_range = (float(level), float(level))
+                generator.curriculum = False
         # camera follows robot 0
         env_cfg.viewer.origin_type = "asset_root"
         env_cfg.viewer.asset_name = "robot"
@@ -146,8 +160,7 @@ def main() -> None:
             # terrain pin and fault keys: the helpers of the recovery videos
             recovery = runpy.run_path("scripts/forge/recovery/render_recovery.py")
             base = env.unwrapped
-            if args.terrain:
-                type_name, level = args.terrain.split(":")
+            if args.terrain and terrain_curriculum is not None:
                 logger.info(f"Terrain: {recovery['_pin'](base, type_name, float(level))}")
             # fault keys, on a Recovery task only (its three injectors; ANYmal D has no stuck foot)
             events = base.event_manager
