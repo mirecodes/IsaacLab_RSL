@@ -48,7 +48,7 @@ import torch
 import warp as wp
 from isaaclab_newton.assets import Articulation
 from isaaclab_newton.physics import NewtonBuilderCfg
-from newton import ShapeFlags
+from newton import GeoType, ShapeFlags
 
 from pxr import UsdGeom, UsdPhysics
 
@@ -226,12 +226,14 @@ class SoftContactArticulation(Articulation):
         asset_token = f"/{self.cfg.prim_path.rsplit('/', 1)[-1]}/"
 
         terrain_path = self.cfg.terrain_prim_path
+        # a terrain converted to a Newton heightfield (``newton_manager._inject_terrain_heightfields``) is added
+        # without a label, so global heightfields count as terrain whatever their label
         terrain_shapes = [
             i
             for i in range(len(builder.shape_world))
             if builder.shape_world[i] == -1
             and (int(builder.shape_flags[i]) & collide)
-            and str(builder.shape_label[i]).startswith(terrain_path)
+            and (str(builder.shape_label[i]).startswith(terrain_path) or builder.shape_type[i] == GeoType.HFIELD)
         ]
         if not terrain_shapes:
             print(
